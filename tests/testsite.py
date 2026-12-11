@@ -3,6 +3,7 @@
 Test credentials only: tester / test-pass-123.
 
 /tallN        page N pixels high: red band on top, lazy green image, blue band at the bottom
+/bandsN       page N pixels high in 1000 px bands; band i is rgb(i%256, i*7%256, 100)
 /basic        needs HTTP authentication
 /private      redirects to a login form until logged in
 /settings     behind the login, has a password form that pagecap must not submit
@@ -56,6 +57,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/green.png":
             time.sleep(1)
             self.reply(200, solid_png((0, 255, 0)), "image/png")
+        elif path.startswith("/bands"):
+            self.reply(200, "<body style='margin:0'>" + "".join(
+                f"<div style='height:1000px;background:rgb({i % 256},{i * 7 % 256},100)'></div>"
+                for i in range(int(path[6:]) // 1000)))
         elif path.startswith("/tall"):
             self.reply(200, page(int(path[5:] or 5000)))
         elif path == "/basic":

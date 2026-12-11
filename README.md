@@ -27,6 +27,7 @@ This writes `en.wikipedia.org-wiki-Screenshot.png` to the current directory. Exi
 | `-m`, `--manual` | Open a browser window and log in yourself |
 | `-f`, `--file` | Text file with one URL per line |
 | `-o`, `--output` | Folder for the PNG files, created if needed (default: current folder) |
+| `-n`, `--nolimit` `[PX]` | Capture pages taller than 30,000 px, as one PNG or in chunks |
 | `-s`, `--silent` | Exit after the capture or the list, without asking what next |
 | `-i`, `--interactive` | Ask what to do next even if input is not a terminal |
 | `-u`, `--username` | Username, for pages behind a login |
@@ -81,6 +82,23 @@ The login carries over. When input is not a terminal (in a script that pipes inp
 
 With `-m -s` you still press Enter once, after logging in. `-s` does not hide messages, and a password or install question is still asked if one is needed.
 
+### Very tall pages
+
+Pages are cut off at 30,000 px unless `-n` is given.
+
+```powershell
+.venv\Scripts\python pagecap.py -n https://site/page
+```
+
+```powershell
+.venv\Scripts\python pagecap.py -n 20000 https://site/page
+```
+
+- **`-n` alone** saves the whole page as one PNG. Many viewers have trouble opening very tall pictures, and pagecap warns about it. Above 150,000 px the picture has to be joined from slices, which needs Pillow; pagecap offers to install it.
+- **`-n PX`** saves the whole page as `name-part01.png`, `name-part02.png`, and so on, each at most PX px high (at least 100). A page that fits in one chunk keeps its normal name.
+
+Even with `-n`, pagecap stops at 1,000,000 px, because some pages keep growing for as long as you scroll.
+
 ### File names
 
 The name is the URL without `https://` or `http://`, with `/` turned into `-`. Characters that Windows does not allow (`: ? * " < > | \`) also become `-`. Very long names are shortened and given a short hash. Names Windows reserves, such as `con`, get a `_` in front.
@@ -107,7 +125,7 @@ The exit code is 0 when everything was captured, 1 when something failed, 2 for 
 
 ## Limits
 
-- Pages are rendered 1280 pixels wide and cut off at 30,000 pixels high.
+- Pages are rendered 1280 pixels wide, and cut off at 30,000 pixels high unless `-n` is given.
 - Cookie banners and popups appear in the picture.
 - Panels that scroll inside the page are not expanded, only the page itself.
 - Some sites block automated browsers, also with `-m`.

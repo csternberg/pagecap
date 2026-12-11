@@ -38,7 +38,8 @@ Prompts can be driven by piping answers in. The menu only appears for piped inpu
 - `run()` checks switches, URLs and the output folder before it loads Playwright, asks for a password or starts a browser.
 - `Session` holds one browser context for the whole run, so a login carries over. `open()` navigates and logs in; `save()` names and writes the file.
 - `run_session()` does the first capture or list, then `menu()` asks what to do next.
-- `screenshot()` scrolls first so lazy content loads, and cuts off at `MAX_HEIGHT`.
+- `screenshots()` scrolls first so lazy content loads, then returns one PNG or several chunks. Without `-n` it cuts off at `MAX_HEIGHT`.
+- Chromium renders a single screenshot wrongly, without an error, somewhere above 150,000 px (`SAFE_HEIGHT`) and below 342,000 px. Above `SAFE_HEIGHT`, `stitch()` joins slices into one PNG. Pillow is only needed there, and is offered for installation on demand.
 
 ## Conventions
 

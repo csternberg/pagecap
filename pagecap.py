@@ -5,23 +5,31 @@ import argparse
 import getpass
 import hashlib
 import importlib
+import io
 import os
 import re
+import struct
 import subprocess
 import sys
+import zlib
 from urllib.parse import urlsplit
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 WIDTH, HEIGHT = 1280, 900
-MAX_HEIGHT = 30000          # stops endless-scroll pages
+MAX_HEIGHT = 30000          # default cut-off
+SAFE_HEIGHT = 150000        # Chromium renders one screenshot correctly at least this far
+RUNAWAY_HEIGHT = 1000000    # even without a limit, stop pages that never end
+MIN_CHUNK = 100
 MAX_NAME = 200              # characters, before ".png"
 MAX_PATH = 240              # keeps clear of the Windows limit of 260
 LOAD_TIMEOUT = 60000        # milliseconds
 SETTLE_TIMEOUT = 10000
 LOGIN_TIMEOUT = 15000
+SHOT_TIMEOUT = 180000
 
 INSTALL_PACKAGE = [sys.executable, "-m", "pip", "install", "playwright>=1.40"]
+INSTALL_PILLOW = [sys.executable, "-m", "pip", "install", "Pillow"]
 INSTALL_BROWSER = [sys.executable, "-m", "playwright", "install", "chromium"]
 
 # Names Windows reserves for devices, whatever the extension.
@@ -334,22 +342,93 @@ def asks_for_password(playwright, url):
         anonymous.dispose()
 
 
-def screenshot(page):
-    """Return the PNG bytes of everything on the page."""
-    page.evaluate(SCROLL_JS, MAX_HEIGHT)
+def load_page_fully(page, limit):
+    """Scroll through the page down to limit. Return the page's width and height."""
+    page.evaluate(SCROLL_JS, limit)
     settle(page)
     try:
         page.wait_for_function(IMAGES_DONE_JS, timeout=SETTLE_TIMEOUT)
     except PlaywrightTimeout:
         warn("warning: some images had not finished loading")
-
-    width, height = page.evaluate(
+    return page.evaluate(
         "() => [document.documentElement.scrollWidth, document.documentElement.scrollHeight]")
-    if height > MAX_HEIGHT:
-        warn(f"warning: page is {height} px tall, cut off at {MAX_HEIGHT}")
-        return page.screenshot(full_page=True, clip={
-            "x": 0, "y": 0, "width": width, "height": MAX_HEIGHT})
-    return page.screenshot(full_page=True)
+
+
+def shoot(page, width, top, height):
+    """PNG bytes of one horizontal slice of the page."""
+    return page.screenshot(full_page=True, timeout=SHOT_TIMEOUT,
+                           clip={"x": 0, "y": top, "width": width, "height": height})
+
+
+def png_chunk(kind, data):
+    return (struct.pack(">I", len(data)) + kind + data
+            + struct.pack(">I", zlib.crc32(kind + data)))
+
+
+def stitch(page, width, height):
+    """One PNG of a page too tall for a single screenshot, put together slice by slice."""
+    try:
+        image_module = importlib.import_module("PIL.Image")
+    except ImportError:
+        if not offer_install("Pillow (needed to join a picture this tall)", INSTALL_PILLOW):
+            raise CaptureError("cannot make one PNG of this page without Pillow; "
+                               "use -n PX to save it in chunks") from None
+        importlib.invalidate_caches()
+        image_module = importlib.import_module("PIL.Image")
+    image_module.MAX_IMAGE_PIXELS = None    # these are our own screenshots
+
+    compressor = zlib.compressobj()
+    data = []
+    for top in range(0, height, MAX_HEIGHT):
+        tile = image_module.open(io.BytesIO(
+            shoot(page, width, top, min(MAX_HEIGHT, height - top)))).convert("RGB")
+        pixels, row = tile.tobytes(), tile.width * 3
+        for offset in range(0, len(pixels), row):      # 0 = row stored unfiltered
+            data.append(compressor.compress(b"\0" + pixels[offset:offset + row]))
+    data.append(compressor.flush())
+    header = struct.pack(">IIBBBBB", tile.width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", header)
+            + png_chunk(b"IDAT", b"".join(data)) + png_chunk(b"IEND", b""))
+
+
+def screenshots(page, nolimit=None):
+    """Return how many PNGs the page needs, and a generator of their bytes."""
+    unlimited, chunk = nolimit is not None, nolimit or None
+    limit = RUNAWAY_HEIGHT if unlimited else MAX_HEIGHT
+    width, height = load_page_fully(page, limit)
+    if height > limit:
+        hint = "" if unlimited else "; use -n to get all of it"
+        warn(f"warning: page is {height} px tall, cut off at {limit}{hint}")
+        height = limit
+
+    tallest = min(height, chunk or height)
+    if tallest > MAX_HEIGHT:
+        warn(f"warning: the PNG is {tallest} px tall and may be difficult to open")
+
+    if chunk is not None and height > chunk:
+        tops = range(0, height, chunk)
+        return len(tops), (shoot(page, width, top, min(chunk, height - top)) for top in tops)
+
+    def whole():
+        if height > SAFE_HEIGHT:
+            yield stitch(page, width, height)
+        else:
+            yield shoot(page, width, 0, height)
+    return 1, whole()
+
+
+def part_names(directory, name, count):
+    """Names for a page saved in several files, none of which exists yet."""
+    if count == 1:
+        return [name]
+    base, number = name[:-4], 1
+    digits = max(2, len(str(count)))
+    while True:
+        stem = base if number == 1 else f"{base}-{number}"
+        names = [f"{stem}-part{part:0{digits}}.png" for part in range(1, count + 1)]
+        if not any(os.path.exists(os.path.join(directory, each)) for each in names):
+            return names
+        number += 1
 
 
 def refusal(status, with_user):
@@ -381,8 +460,10 @@ class Session:
     The password is only kept in memory; the browser profile is thrown away on exit.
     """
 
-    def __init__(self, playwright, home, output, user=None, password=None, manual=False):
+    def __init__(self, playwright, home, output, user=None, password=None, manual=False,
+                 nolimit=None):
         self.playwright = playwright
+        self.nolimit = nolimit       # see chunk_size()
         self.home = home        # the password is only offered to this site
         self.output = output
         self.user = user
@@ -446,15 +527,20 @@ class Session:
         return page
 
     def save(self, page, url):
-        """Write the page to a PNG named after url, and report the name."""
+        """Write the page to PNG files named after url, and report their names."""
         if "://" not in url:
             raise CaptureError("there is no web page to capture")
         room = MAX_PATH - len(os.path.abspath(self.output))
         name = png_name(url, max(32, min(MAX_NAME, room)))
-        target = write_png(self.output, name, screenshot(page))
-        if os.path.basename(target) != name:
-            warn(f"note: {name} already exists")
-        print(os.path.normpath(target))
+        count, images = screenshots(page, self.nolimit)
+        names = part_names(self.output, name, count)
+        if count > 1 and not names[0].startswith(name[:-4] + "-part"):
+            warn(f"note: parts of {name[:-4]} already exist")
+        for each, image in zip(names, images):
+            target = write_png(self.output, each, image)
+            if os.path.basename(target) != each:
+                warn(f"note: {each} already exists")
+            print(os.path.normpath(target))
 
     def run(self, action, url=None):
         """Do one capture. Report failure and return False, so the rest can go on."""
@@ -571,6 +657,25 @@ def run_session(session, urls, interactive, listed, silent=False):
 
 # --- command line ----------------------------------------------------------
 
+def chunk_size(text):
+    """The value of -n: 0 for one PNG of any height, else the largest height of a chunk."""
+    if not text.isdigit() or 0 < int(text) < MIN_CHUNK:
+        raise argparse.ArgumentTypeError(f"needs a whole number of pixels, at least {MIN_CHUNK}")
+    return int(text)
+
+
+def add_default_chunk(argv):
+    """Give -n its 0 where the next word is not a number, so that a URL is not taken for one."""
+    result = []
+    for position, word in enumerate(argv):
+        result.append(word)
+        if word == "--nolimit" or re.fullmatch(r"-[hHiIsSmMvV]*[nN]", word):
+            following = argv[position + 1] if position + 1 < len(argv) else ""
+            if not re.fullmatch(r"-?\d[\d.,]*(px|k)?", following):
+                result.append("0")
+    return result
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="pagecap", add_help=False,   # help is added below, to get -H as well
@@ -584,6 +689,10 @@ def build_parser():
                         help="where to put the PNG files (default: the current folder)")
     parser.add_argument("-i", "-I", "--interactive", action="store_true",
                         help="ask what to do next even if input is not a terminal")
+    parser.add_argument("-n", "-N", "--nolimit", nargs="?", type=chunk_size, metavar="PX",
+                        help=f"do not cut pages off at {MAX_HEIGHT} px. Alone: one PNG, however "
+                             "tall (it may be difficult to open). With PX: several PNG files, "
+                             "each at most PX px high")
     parser.add_argument("-s", "-S", "--silent", action="store_true",
                         help="exit after the capture or the list, without asking what next")
     parser.add_argument("-m", "-M", "--manual", action="store_true",
@@ -613,7 +722,8 @@ def collect_urls(parser, args):
 
 def run(argv=None):
     parser = build_parser()
-    args = parser.parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    args = parser.parse_intermixed_args(add_default_chunk(argv))
     if args.password is not None and args.user is None:
         parser.error("-p needs -u")
     if args.silent and args.interactive:
@@ -648,7 +758,8 @@ def run(argv=None):
     session = None
     try:
         with sync_playwright() as playwright:
-            session = Session(playwright, urls[0], args.output, args.user, password, args.manual)
+            session = Session(playwright, urls[0], args.output, args.user, password, args.manual,
+                              args.nolimit)
             try:
                 listed = bool(args.file) or len(urls) > 1
                 good &= run_session(session, urls, args.interactive, listed, args.silent)

@@ -1,0 +1,65 @@
+# CLAUDE.md
+
+## Project
+
+`pagecap.py` is a single-file Python CLI that saves whole web pages as PNG files using Playwright's Chromium. User-facing documentation is in `README.md`.
+
+## Setup
+
+```
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m playwright install chromium
+```
+
+Developed on Windows 10 with Python 3.14 and Playwright 1.66. Playwright is the only dependency; do not add more without a good reason.
+
+## Running and testing
+
+There is no automated test suite. `tests/testsite.py` is a local site with made-up credentials that covers the cases. Start it in one terminal:
+
+```
+.venv\Scripts\python tests\testsite.py
+```
+
+Then run pagecap against it from another, writing outside the repo:
+
+```
+.venv\Scripts\python pagecap.py -s -o %TEMP%\pagecap-test http://127.0.0.1:8765/tall25000
+.venv\Scripts\python pagecap.py -s -o %TEMP%\pagecap-test -u tester -p test-pass-123 http://127.0.0.1:8765/private
+```
+
+(In PowerShell write `$env:TEMP` for `%TEMP%`.) The paths the site serves are listed at the top of the file. Open the PNG and check that the blue band is at the bottom and the green image is there. Never test with real credentials.
+
+Prompts can be driven by piping answers in. The menu only appears for piped input with `-i` or `-m`.
+
+## How it fits together
+
+- `run()` checks switches, URLs and the output folder before it loads Playwright, asks for a password or starts a browser.
+- `Session` holds one browser context for the whole run, so a login carries over. `open()` navigates and logs in; `save()` names and writes the file.
+- `run_session()` does the first capture or list, then `menu()` asks what to do next.
+- `screenshot()` scrolls first so lazy content loads, and cuts off at `MAX_HEIGHT`.
+
+## Conventions
+
+- **Switches:** every switch has a `--long` form and a single letter that works in both cases (`-s` and `-S`). Keep `build_parser()` and the table in `README.md` in step.
+- **Version:** bump `__version__` when behaviour changes.
+- **Playwright is imported late** (`load_playwright()`), so that `-h` works and a missing package can be offered for installation. Do not import it at the top of the file.
+- **Output:** never overwrite an existing file; write through `write_png()`.
+- **Messages:** saved file names go to stdout; warnings and errors go through `warn()` to stderr. Ask questions with `ask()`, which returns `None` on Ctrl+C or end of input.
+- **Errors:** catch specific exceptions. One bad page must not stop a list (`Session.run()`); `FatalError` and `LoginError` do.
+- **Install commands** shown to the user must be safe to paste into PowerShell (quote arguments containing `>`).
+
+## Security rules
+
+- Never write a password or session to disk, and mask the password in messages (`Session.report()`).
+- The password is only offered to the site of the first URL. Keep the host check in `form_login()` and the `origin` on HTTP credentials.
+- A failed login ends the run, so a wrong password is not retried until the account is locked.
+- Once logged in, do not submit a password form on the page that was asked for: it may be a "change password" form.
+- Do not add tricks to get past bot detection or CAPTCHAs. `-m` lets the user log in by hand.
+
+## Ideas not done
+
+- Expanding panels that scroll inside a page.
+- Dismissing cookie banners.
+- Two-step login forms with `-u`.

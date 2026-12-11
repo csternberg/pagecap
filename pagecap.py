@@ -1,0 +1,676 @@
+#!/usr/bin/env python3
+"""pagecap - save a whole web page, including the parts below the fold, as one PNG."""
+
+import argparse
+import getpass
+import hashlib
+import importlib
+import os
+import re
+import subprocess
+import sys
+from urllib.parse import urlsplit
+
+__version__ = "1.4.0"
+
+WIDTH, HEIGHT = 1280, 900
+MAX_HEIGHT = 30000          # stops endless-scroll pages
+MAX_NAME = 200              # characters, before ".png"
+MAX_PATH = 240              # keeps clear of the Windows limit of 260
+LOAD_TIMEOUT = 60000        # milliseconds
+SETTLE_TIMEOUT = 10000
+LOGIN_TIMEOUT = 15000
+
+INSTALL_PACKAGE = [sys.executable, "-m", "pip", "install", "playwright>=1.40"]
+INSTALL_BROWSER = [sys.executable, "-m", "playwright", "install", "chromium"]
+
+# Names Windows reserves for devices, whatever the extension.
+RESERVED_NAMES = re.compile(r"(?i)^(con|prn|aux|nul|com\d|lpt\d)(\.|$)")
+
+# What the browser's error codes mean.
+BROWSER_ERRORS = {
+    "ERR_NAME_NOT_RESOLVED": "no server has that name; check the spelling",
+    "ERR_CONNECTION_REFUSED": "the server refused the connection",
+    "ERR_CONNECTION_TIMED_OUT": "the server did not answer",
+    "ERR_CONNECTION_RESET": "the connection was broken off",
+    "ERR_CONNECTION_CLOSED": "the connection was broken off",
+    "ERR_EMPTY_RESPONSE": "the server sent nothing back",
+    "ERR_ADDRESS_UNREACHABLE": "the address cannot be reached",
+    "ERR_ADDRESS_INVALID": "that is not a usable address",
+    "ERR_INTERNET_DISCONNECTED": "there is no network connection",
+    "ERR_CERT": "the site's security certificate is not trusted",
+    "ERR_SSL": "a secure connection could not be made",
+    "ERR_TOO_MANY_REDIRECTS": "the page redirects endlessly",
+    "ERR_UNSAFE_PORT": "the browser does not allow that port",
+    "ERR_FILE_NOT_FOUND": "there is no such file",
+    "Download is starting": "that address is a file download, not a web page",
+}
+
+# Scroll through the page so lazy-loaded content gets fetched.
+SCROLL_JS = """async (maxHeight) => {
+    const root = document.documentElement;
+    const pause = () => new Promise(done => setTimeout(done, 150));
+    document.querySelectorAll('img[loading=lazy]').forEach(img => img.loading = 'eager');
+    for (let y = 0; y < Math.min(root.scrollHeight, maxHeight); y += window.innerHeight * 0.8) {
+        window.scrollTo({top: y, behavior: 'instant'});
+        await pause();
+    }
+    window.scrollTo({top: 0, behavior: 'instant'});
+    await pause();
+}"""
+
+IMAGES_DONE_JS = "() => [...document.images].every(img => img.complete)"
+
+# Set by load_playwright(), so that a missing package can be dealt with.
+PlaywrightError = PlaywrightTimeout = sync_playwright = None
+
+
+class CaptureError(Exception):
+    """This page could not be captured."""
+
+
+class FatalError(Exception):
+    """The run cannot go on."""
+
+
+class LoginError(FatalError):
+    """Logging in failed. Trying again for the next page could lock the account."""
+
+
+def warn(message):
+    print(f"pagecap: {message}", file=sys.stderr)
+
+
+def ask(prompt):
+    """input() that returns None when there is no answer to be had."""
+    try:
+        return input(prompt).strip()
+    except (KeyboardInterrupt, EOFError):
+        print()
+        return None
+
+
+# --- prerequisites ---------------------------------------------------------
+
+def offer_install(missing, command):
+    """Ask to run an install command. Return True if it succeeded."""
+    # Quoted so that the shell does not read the ">" in "playwright>=1.40" as a redirect.
+    shown = " ".join(f'"{part}"' if re.search(r"[\s<>&|]", part) else part for part in command)
+    if os.name == "nt" and shown.startswith('"'):
+        shown = "& " + shown            # PowerShell needs this before a quoted program
+    warn(f"{missing} is not installed.")
+    answer = ask("Install it now? [Y/n] ")
+    if answer is None or answer.lower() not in ("", "y", "yes"):
+        warn(f"to install it yourself, run:\n  {shown}")
+        return False
+    if subprocess.call(command) != 0:
+        warn(f"the installation failed. The command was:\n  {shown}")
+        return False
+    return True
+
+
+def load_playwright():
+    """Import Playwright, offering to install it if it is missing."""
+    global PlaywrightError, PlaywrightTimeout, sync_playwright
+    for attempt in (1, 2):
+        try:
+            module = importlib.import_module("playwright.sync_api")
+        except ImportError as error:
+            if attempt == 2:
+                warn(f"Playwright still cannot be loaded ({error}); try running pagecap again")
+                return False
+            if not offer_install("the Python package 'playwright'", INSTALL_PACKAGE):
+                return False
+            importlib.invalidate_caches()
+        else:
+            PlaywrightError = module.Error
+            PlaywrightTimeout = module.TimeoutError
+            sync_playwright = module.sync_playwright
+            return True
+
+
+def launch_browser(playwright, headless):
+    """Start Chromium, offering to download it if it is missing."""
+    try:
+        return playwright.chromium.launch(headless=headless)
+    except PlaywrightError as error:
+        message = str(error)
+        if "Executable doesn't exist" in message:
+            if offer_install("the Chromium browser that Playwright uses", INSTALL_BROWSER):
+                return playwright.chromium.launch(headless=headless)
+            raise FatalError("cannot go on without the browser") from error
+        if "missing dependencies" in message:
+            raise FatalError("the system lacks libraries that Chromium needs; run:\n"
+                             f"  {sys.executable} -m playwright install-deps chromium") from error
+        raise
+
+
+# --- URLs and files --------------------------------------------------------
+
+def normalize_url(url):
+    return url if "://" in url else "https://" + url
+
+
+def without_credentials(url):
+    return re.sub(r"(://)[^/?#]*@", r"\1", url)
+
+
+def check_url(text):
+    """Return the full URL for what the user wrote, or raise ValueError saying why not."""
+    text = text.strip()
+    if re.match(r"(?i)(https?|file):(?!//)", text):
+        raise ValueError("expected // after the colon")
+    url = normalize_url(text)
+    try:
+        parts = urlsplit(url)
+        parts.port      # raises if the port is not a number in range
+    except ValueError:
+        raise ValueError("not a valid address") from None
+    if parts.scheme.lower() not in ("http", "https", "file"):
+        raise ValueError("only http, https and file addresses can be captured")
+    if parts.scheme.lower() != "file":
+        host = parts.hostname or ""
+        if (not host or host.startswith(".") or ".." in host
+                or re.search(r"[\s<>\"'{}|\\^`]", parts.netloc)):
+            raise ValueError("not a valid address")
+    return url
+
+
+def png_name(url, limit=MAX_NAME):
+    """Name the file after the URL: no scheme or credentials, '/' becomes '-'."""
+    name = without_credentials(url).split("://", 1)[1].rstrip("/")
+    # Windows also forbids these characters in file names.
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", name).strip(" ").rstrip(" .")
+    if RESERVED_NAMES.match(name):
+        name = "_" + name
+    if len(name) > limit:
+        digest = hashlib.sha1(url.encode("utf-8", "replace")).hexdigest()[:8]
+        name = f"{name[:limit - 9]}-{digest}"
+    return (name or "page") + ".png"
+
+
+def prepare_output(directory):
+    """Create the output folder if needed and make sure files can be written there."""
+    os.makedirs(directory, exist_ok=True)
+    probe = os.path.join(directory, f".pagecap-{os.getpid()}.test")
+    with open(probe, "wb"):
+        pass
+    os.remove(probe)
+
+
+def write_png(directory, name, image):
+    """Write image under name, or name-2, name-3... Existing files are never replaced."""
+    partial = os.path.join(directory, f".pagecap-{os.getpid()}.part")
+    try:
+        with open(partial, "wb") as handle:
+            handle.write(image)
+        stem = name[:-4]
+        for number in range(1, 10000):
+            target = os.path.join(directory, name if number == 1 else f"{stem}-{number}.png")
+            try:
+                open(target, "xb").close()      # claims the name
+            except FileExistsError:
+                continue
+            except PermissionError:
+                if os.path.isdir(target):       # a folder has the name
+                    continue
+                raise
+            try:
+                os.replace(partial, target)
+            except OSError:
+                os.remove(target)
+                raise
+            return target
+        raise CaptureError(f"too many files are already called {stem}")
+    finally:
+        if os.path.exists(partial):
+            os.remove(partial)
+
+
+def read_url_file(path):
+    """One URL per line. Empty lines and lines starting with # are skipped."""
+    with open(path, "rb") as handle:
+        data = handle.read()
+    # Windows PowerShell's ">" writes UTF-16.
+    utf16 = data.startswith((b"\xff\xfe", b"\xfe\xff"))
+    text = data.decode("utf-16" if utf16 else "utf-8-sig")
+    if "\0" in text:
+        raise ValueError("it is not a text file")
+    lines = [line.strip() for line in text.splitlines()]
+    return [line for line in lines if line and not line.startswith("#")]
+
+
+def filter_urls(texts):
+    """Return the usable URLs, each once, and whether all of them were usable."""
+    urls, good = [], True
+    for text in texts:
+        try:
+            url = check_url(text)
+        except ValueError as error:
+            warn(f"skipping {text!r}: {error}")
+            good = False
+            continue
+        if url in urls:
+            warn(f"note: {without_credentials(url)} is listed twice; capturing it once")
+        else:
+            urls.append(url)
+    return urls, good
+
+
+# --- browser ---------------------------------------------------------------
+
+def related_hosts(a, b):
+    return a == b or a.endswith("." + b) or b.endswith("." + a)
+
+
+def settle(page):
+    """Wait for the network to go quiet, but not forever."""
+    try:
+        page.wait_for_load_state("networkidle", timeout=SETTLE_TIMEOUT)
+    except PlaywrightTimeout:
+        pass
+
+
+def goto(page, url):
+    response = page.goto(url, wait_until="load", timeout=LOAD_TIMEOUT)
+    settle(page)
+    return response
+
+
+def password_fields(page):
+    return page.locator("input[type=password]:not([autocomplete=new-password]):visible")
+
+
+def host_of(url):
+    return urlsplit(url).hostname or ""
+
+
+def form_login(page, home, user, password):
+    """Fill in and submit the login form that the page is showing."""
+    here = host_of(page.url)
+    if not related_hosts(here, host_of(home)):
+        raise LoginError(f"the login form is on {here}, not {host_of(home)}; "
+                         "credentials were not entered (try -m)")
+
+    field = password_fields(page).first
+    form = field.locator("xpath=ancestor::form[1]")
+    scope = form if form.count() else page.locator("body")
+    names = scope.locator(
+        "input[autocomplete=username]:visible, input[type=email]:visible, "
+        "input[type=text]:visible, input[type=tel]:visible, input:not([type]):visible")
+    if not names.count():
+        raise LoginError("found a password field but no username field (try -m)")
+
+    names.first.fill(user)
+    field.fill(password)
+    button = scope.locator("button[type=submit]:visible, input[type=submit]:visible, "
+                           "button:not([type]):visible")
+    if form.count() and button.count():
+        button.first.click()
+    else:
+        field.press("Enter")
+
+    try:
+        field.wait_for(state="hidden", timeout=LOGIN_TIMEOUT)
+        page.wait_for_load_state("load", timeout=LOAD_TIMEOUT)
+        settle(page)
+    except PlaywrightTimeout:
+        pass
+    if password_fields(page).count():
+        raise LoginError("login failed: the password field is still showing")
+
+
+def asks_for_password(playwright, url):
+    """True if the server wants HTTP authentication for url.
+
+    The browser does not say whether it used the credentials, so ask again without them.
+    """
+    anonymous = playwright.request.new_context()
+    try:
+        return anonymous.get(url, timeout=SETTLE_TIMEOUT).status == 401
+    except PlaywrightError:
+        return True     # cannot tell, so do not warn
+    finally:
+        anonymous.dispose()
+
+
+def screenshot(page):
+    """Return the PNG bytes of everything on the page."""
+    page.evaluate(SCROLL_JS, MAX_HEIGHT)
+    settle(page)
+    try:
+        page.wait_for_function(IMAGES_DONE_JS, timeout=SETTLE_TIMEOUT)
+    except PlaywrightTimeout:
+        warn("warning: some images had not finished loading")
+
+    width, height = page.evaluate(
+        "() => [document.documentElement.scrollWidth, document.documentElement.scrollHeight]")
+    if height > MAX_HEIGHT:
+        warn(f"warning: page is {height} px tall, cut off at {MAX_HEIGHT}")
+        return page.screenshot(full_page=True, clip={
+            "x": 0, "y": 0, "width": width, "height": MAX_HEIGHT})
+    return page.screenshot(full_page=True)
+
+
+def refusal(status, with_user):
+    """Explain an HTTP 401 or 403."""
+    if status == 401:
+        hint = "check -u and -p" if with_user else "use -u, or -m to log in yourself"
+        return f"the server wants a login (HTTP 401); {hint}"
+    return ("the server refused the page (HTTP 403). This need not mean a wrong password: "
+            "the login may be on another page, the site may block automated browsers, "
+            "or the account may lack access. Try -m")
+
+
+def explain(error):
+    """Turn an exception into one readable line."""
+    message = str(error)
+    for code, meaning in BROWSER_ERRORS.items():
+        if code in message:
+            return meaning
+    if PlaywrightTimeout and isinstance(error, PlaywrightTimeout):
+        return "timed out waiting for the page"
+    if isinstance(error, PlaywrightError or ()):
+        return message.split("\n", 1)[0]    # leave out Playwright's call log
+    return message
+
+
+class Session:
+    """One browser for all the pages of a run, so that a login carries over.
+
+    The password is only kept in memory; the browser profile is thrown away on exit.
+    """
+
+    def __init__(self, playwright, home, output, user=None, password=None, manual=False):
+        self.playwright = playwright
+        self.home = home        # the password is only offered to this site
+        self.output = output
+        self.user = user
+        self.password = password
+        self.manual = manual
+        self.logged_in = False
+
+        credentials = None
+        if user is not None:
+            parts = urlsplit(home)
+            # origin stops the browser from offering the password to any other server.
+            credentials = {"username": user, "password": password,
+                           "origin": f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}"}
+        self.browser = launch_browser(playwright, headless=not manual)
+        self.context = self.browser.new_context(viewport={"width": WIDTH, "height": HEIGHT},
+                                                http_credentials=credentials)
+        self.context.new_page()
+
+    def current_page(self):
+        """The newest open tab."""
+        self.context.cookies()      # lets Playwright notice tabs the user opened or closed
+        if not self.context.pages:
+            raise FatalError("the browser window has been closed")
+        return self.context.pages[-1]
+
+    def open(self, url):
+        """Go to url, logging in if the page asks and there are credentials."""
+        page = self.current_page()
+        response = goto(page, url)
+        if self.manual:
+            if response and response.status >= 400:
+                warn(f"warning: the server answered HTTP {response.status}")
+            return page
+
+        if self.user is not None and related_hosts(host_of(url), host_of(self.home)):
+            refused = bool(response) and response.status in (401, 403)
+            # Once logged in, a password field on the requested page itself is more likely
+            # a settings form than a login, so it must not be submitted.
+            sent_away = page.url.split("#")[0].rstrip("/") != url.split("#")[0].rstrip("/")
+            if password_fields(page).count() and (not self.logged_in or sent_away or refused):
+                try:
+                    form_login(page, self.home, self.user, self.password)
+                except PlaywrightError as error:
+                    raise LoginError(f"login failed: {explain(error)}") from error
+                self.logged_in = True
+                # Logging in often lands somewhere else, so go back.
+                response = goto(page, url)
+                if password_fields(page).count() and page.url.rstrip("/") != url.rstrip("/"):
+                    raise LoginError("login did not stick: the page asks for it again")
+            elif not self.logged_in and response and response.ok:
+                if asks_for_password(self.playwright, url):
+                    self.logged_in = True
+                else:
+                    warn("warning: nothing asked for a login; the page is captured as a "
+                         "visitor sees it")
+
+        if response and response.status in (401, 403):
+            raise CaptureError(refusal(response.status, self.user is not None))
+        if response and response.status >= 400:
+            warn(f"warning: the server answered HTTP {response.status}")
+        return page
+
+    def save(self, page, url):
+        """Write the page to a PNG named after url, and report the name."""
+        if "://" not in url:
+            raise CaptureError("there is no web page to capture")
+        room = MAX_PATH - len(os.path.abspath(self.output))
+        name = png_name(url, max(32, min(MAX_NAME, room)))
+        target = write_png(self.output, name, screenshot(page))
+        if os.path.basename(target) != name:
+            warn(f"note: {name} already exists")
+        print(os.path.normpath(target))
+
+    def run(self, action, url=None):
+        """Do one capture. Report failure and return False, so the rest can go on."""
+        try:
+            action()
+            return True
+        except (CaptureError, PlaywrightError, OSError) as error:
+            if not self.browser.is_connected():
+                raise FatalError("the browser has stopped") from error
+            self.report(error, url)
+            if "crash" in str(error).lower() and not self.manual:
+                self.current_page().close()
+                self.context.new_page()
+            return False
+
+    def report(self, error, url=None):
+        message = explain(error)
+        if url:
+            message = f"{without_credentials(url)}: {message}"
+        if self.password:
+            # Playwright's messages can quote the values it typed.
+            message = message.replace(self.password, "***")
+        warn(message)
+
+    def capture(self, url):
+        return self.run(lambda: self.save(self.open(url), url), url)
+
+    def capture_shown(self):
+        def action():
+            page = self.current_page()
+            settle(page)
+            self.save(page, page.url)
+        return self.run(action)
+
+
+def capture_all(session, urls):
+    good = True
+    for url in urls:
+        good &= session.capture(url)
+    return good
+
+
+def capture_typed(session, text):
+    """Capture a URL the user typed at a prompt."""
+    try:
+        url = check_url(text)
+    except ValueError as error:
+        warn(f"{text}: {error}")
+        return False
+    return session.capture(url)
+
+
+def capture_file(session, path):
+    """Capture the pages listed in a file named at a prompt."""
+    try:
+        texts = read_url_file(path)
+    except (OSError, ValueError) as error:
+        warn(f"cannot read {path}: {error}")
+        return False
+    urls, good = filter_urls(texts)
+    if not urls:
+        warn(f"no usable URL in {path}")
+        return False
+    return capture_all(session, urls) and good
+
+
+def menu(session):
+    """Ask what to do next, until the user quits. Return False if anything failed."""
+    choices = "q = quit, l = load a list, u = capture a URL"
+    keys = "q, l or u"
+    if session.manual:
+        choices += ", p = capture the page shown"
+        keys = "q, l, u or p"
+    good = True
+    while session.browser.is_connected():
+        answer = ask(f"{choices}: ")
+        if answer is None or answer.lower() == "q":
+            break
+        choice = answer.lower()
+        if choice == "l":
+            path = ask("List file: ")
+            if path:    # Windows puts quotes around a file dragged into the window
+                good &= capture_file(session, path.strip("\"'"))
+        elif choice == "u":
+            text = ask("URL: ")
+            if text:
+                good &= capture_typed(session, text)
+        elif choice == "p" and session.manual:
+            good &= session.capture_shown()
+        elif choice:
+            print(f"Type {keys}.")
+    return good
+
+
+def run_session(session, urls, interactive, listed, silent=False):
+    """Capture urls, then offer more. listed means a file or several URLs were given."""
+    # Without a terminal there is nobody to ask, unless -i says otherwise.
+    more = not silent and (interactive or session.manual or sys.stdin.isatty())
+    if not session.manual:
+        good = capture_all(session, urls)
+    else:
+        session.run(lambda: goto(session.current_page(), urls[0]), urls[0])
+        print("Log in in the browser window.")
+        # With one URL, capture whatever the user has on screen. With a list, capture the list.
+        what = f"the list ({len(urls)} pages)" if listed else "the page shown"
+        answer = ask(f"Press Enter to capture {what}, or q to quit: ")
+        if answer is None or answer.lower() == "q":
+            return True
+        good = capture_all(session, urls) if listed else session.capture_shown()
+    if more:
+        good &= menu(session)
+    return good
+
+
+# --- command line ----------------------------------------------------------
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="pagecap", add_help=False,   # help is added below, to get -H as well
+        description="Save whole web pages as PNG files, named after their URLs. "
+                    "Existing files are never overwritten.")
+    parser.add_argument("-h", "-H", "--help", action="help", help="show this help and exit")
+    parser.add_argument("urls", nargs="*", metavar="url",
+                        help="pages to capture; https:// is assumed if no scheme is given")
+    parser.add_argument("-f", "-F", "--file", help="text file with one URL per line")
+    parser.add_argument("-o", "-O", "--output", default=".", metavar="FOLDER",
+                        help="where to put the PNG files (default: the current folder)")
+    parser.add_argument("-i", "-I", "--interactive", action="store_true",
+                        help="ask what to do next even if input is not a terminal")
+    parser.add_argument("-s", "-S", "--silent", action="store_true",
+                        help="exit after the capture or the list, without asking what next")
+    parser.add_argument("-m", "-M", "--manual", action="store_true",
+                        help="open a browser window and log in yourself")
+    parser.add_argument("-u", "-U", "--username", "--user", dest="user", metavar="NAME",
+                        help="username, for pages behind a login")
+    parser.add_argument("-p", "-P", "--password",
+                        help="password; asked for if -u is given without it")
+    parser.add_argument("-v", "-V", "--version", action="version",
+                        version=f"%(prog)s {__version__}")
+    return parser
+
+
+def collect_urls(parser, args):
+    """Return the usable URLs and whether all of them were."""
+    texts = list(args.urls)
+    if args.file:
+        try:
+            texts += read_url_file(args.file)
+        except (OSError, ValueError) as error:
+            parser.error(f"cannot read {args.file}: {error}")
+    if not texts:
+        parser.error("give at least one URL, or a file of URLs with -f")
+
+    return filter_urls(texts)
+
+
+def run(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.password is not None and args.user is None:
+        parser.error("-p needs -u")
+    if args.silent and args.interactive:
+        parser.error("-s cannot be used with -i")
+    if args.manual and args.user is not None:
+        parser.error("-m cannot be used with -u: you log in yourself in the window")
+
+    # Find the problems before asking for a password or starting a browser.
+    urls, good = collect_urls(parser, args)
+    if not urls:
+        warn("no usable URL")
+        return 1
+    try:
+        prepare_output(args.output)
+    except OSError as error:
+        warn(f"cannot write to {os.path.abspath(args.output)}: {error.strerror or error}. "
+             "Choose another folder with -o")
+        return 1
+    if not load_playwright():
+        return 1
+
+    password = args.password
+    if args.user is not None and password is None:
+        try:
+            password = getpass.getpass("Password: ")
+        except EOFError:
+            warn("no password given")
+            return 1
+    if args.user is not None and urls[0].lower().startswith("http://"):
+        warn("warning: http:// sends the password unencrypted")
+
+    session = None
+    try:
+        with sync_playwright() as playwright:
+            session = Session(playwright, urls[0], args.output, args.user, password, args.manual)
+            try:
+                listed = bool(args.file) or len(urls) > 1
+                good &= run_session(session, urls, args.interactive, listed, args.silent)
+            finally:
+                if session.browser.is_connected():
+                    session.browser.close()
+    except (FatalError, PlaywrightError) as error:
+        if session:
+            session.report(error)
+        else:
+            warn(explain(error))
+        return 1
+    return 0 if good else 1
+
+
+def main(argv=None):
+    try:
+        return run(argv)
+    except KeyboardInterrupt:
+        warn("stopped")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

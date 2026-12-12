@@ -7,37 +7,41 @@
 ## Setup
 
 ```
-python -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.txt
-.venv\Scripts\python -m playwright install chromium
+python -m pip install -r requirements.txt
+python -m playwright install chromium
 ```
 
-Developed on Windows 10 with Python 3.14 and Playwright 1.66. Playwright is the only dependency; do not add more without a good reason.
+Developed on Windows 10 with Python 3.14 and Playwright 1.66. Use the installed Python (a venv is fine if you prefer one). Playwright is the only dependency; do not add more without a good reason.
 
 ## Running and testing
 
 There is no automated test suite. `tests/testsite.py` is a local site with made-up credentials that covers the cases. Start it in one terminal:
 
 ```
-.venv\Scripts\python tests\testsite.py
+python tests\testsite.py
 ```
 
 Then run pagecap against it from another, writing outside the repo:
 
 ```
-.venv\Scripts\python pagecap.py -s -o %TEMP%\pagecap-test http://127.0.0.1:8765/tall25000
-.venv\Scripts\python pagecap.py -s -o %TEMP%\pagecap-test -u tester -p test-pass-123 http://127.0.0.1:8765/private
+python pagecap.py -s -o %TEMP%\pagecap-test http://127.0.0.1:8765/tall25000
+python pagecap.py -s -o %TEMP%\pagecap-test -u tester -p test-pass-123 http://127.0.0.1:8765/private
 ```
 
 (In PowerShell write `$env:TEMP` for `%TEMP%`.) The paths the site serves are listed at the top of the file. Open the PNG and check that the blue band is at the bottom and the green image is there. Never test with real credentials.
 
 Prompts can be driven by piping answers in. The menu only appears for piped input with `-i` or `-m`.
 
+To test `-r`, use `/slowimg` with `-r -i` and pipe in `y` (or `n`) and then `q`. Its image takes 40 seconds the first time, so restart the test site before each try.
+
 ## How it fits together
 
 - `run()` checks switches, URLs and the output folder before it loads Playwright, asks for a password or starts a browser.
 - `Session` holds one browser context for the whole run, so a login carries over. `open()` navigates and logs in; `save()` names and writes the file.
-- `run_session()` does the first capture or list, then `menu()` asks what to do next.
+- `run_session()` does the first capture or list, then `menu()` asks what to do next. It sets `Session.can_ask`: `-r` only asks about retries when someone can answer, and never for the `-f` list given at startup (batch), but does for lists loaded at the menu.
+- `-x` (`Session.already_saved()`) is checked before the page is loaded; `-d` (`Session.pause()`) waits before every capture but the first.
+- With `-f`, `Session.report()` and `filter_urls()` collect problems and `run()` writes them with `write_error_log()`.
+- `check_url()` drops a trailing `/`, also at the end of a query.
 - `screenshots()` scrolls first so lazy content loads, then returns one PNG or several chunks. Without `-n` it cuts off at `MAX_HEIGHT`.
 - Chromium renders a single screenshot wrongly, without an error, somewhere above 150,000 px (`SAFE_HEIGHT`) and below 342,000 px. Above `SAFE_HEIGHT`, `stitch()` joins slices into one PNG. Pillow is only needed there, and is offered for installation on demand.
 

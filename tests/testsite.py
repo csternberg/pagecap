@@ -8,6 +8,7 @@ Test credentials only: tester / test-pass-123.
 /private      redirects to a login form until logged in
 /settings     behind the login, has a password form that pagecap must not submit
 /autologin    logs the browser in without a form (for testing -m)
+/slowimg      a green image that takes 40 s the first time it is asked for, 1 s after that
 /forbidden    answers 403
 /download     a file download instead of a page
 """
@@ -20,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 USER, PASSWORD = "tester", "test-pass-123"
+slow_asked = set()
 
 
 def solid_png(rgb, size=100):
@@ -56,6 +58,19 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/green.png":
             time.sleep(1)
+            self.reply(200, solid_png((0, 255, 0)), "image/png")
+        elif path.startswith("/slowimg"):
+            # the image is added after the load event, so that the page itself loads at once
+            self.reply(200, "<body style='margin:0'><div style='height:200px;background:red'></div>"
+                            "<div id=here style='height:100px'></div>"
+                            "<div style='height:100px;background:blue'></div>"
+                            "<script>addEventListener('load', () => { const img = new Image();"
+                            "img.src = '/slow.png'; img.width = img.height = 100;"
+                            "document.getElementById('here').appendChild(img); })</script>")
+        elif path == "/slow.png":
+            if "x" not in slow_asked:
+                slow_asked.add("x")
+                time.sleep(40)
             self.reply(200, solid_png((0, 255, 0)), "image/png")
         elif path.startswith("/bands"):
             self.reply(200, "<body style='margin:0'>" + "".join(

@@ -7,9 +7,8 @@ Save a whole web page, including the parts you would have to scroll to, as one P
 Needs Python 3.9 or newer.
 
 ```powershell
-python -m venv .venv
-.venv\Scripts\python -m pip install -r requirements.txt
-.venv\Scripts\python -m playwright install chromium
+python -m pip install -r requirements.txt
+python -m playwright install chromium
 ```
 
 If Playwright or its Chromium browser is missing when you run pagecap, it offers to install it.
@@ -17,7 +16,7 @@ If Playwright or its Chromium browser is missing when you run pagecap, it offers
 ## Use
 
 ```powershell
-.venv\Scripts\python pagecap.py https://en.wikipedia.org/wiki/Screenshot
+python pagecap.py https://en.wikipedia.org/wiki/Screenshot
 ```
 
 This writes `en.wikipedia.org-wiki-Screenshot.png` to the current directory. Existing files are never overwritten: the next capture becomes `...-2.png`, then `...-3.png`.
@@ -28,6 +27,9 @@ This writes `en.wikipedia.org-wiki-Screenshot.png` to the current directory. Exi
 | `-f`, `--file` | Text file with one URL per line |
 | `-o`, `--output` | Folder for the PNG files, created if needed (default: current folder) |
 | `-n`, `--nolimit` `[PX]` | Capture pages taller than 30,000 px, as one PNG or in chunks |
+| `-d`, `--delay` `X` | Wait X seconds between captures (default: 0) |
+| `-x`, `--exclude` | Skip pages whose PNG file already exists in the output folder |
+| `-r`, `--retry` | If some images did not load, ask whether to load the page again |
 | `-s`, `--silent` | Exit after the capture or the list, without asking what next |
 | `-i`, `--interactive` | Ask what to do next even if input is not a terminal |
 | `-u`, `--username` | Username, for pages behind a login |
@@ -35,18 +37,18 @@ This writes `en.wikipedia.org-wiki-Screenshot.png` to the current directory. Exi
 | `-v`, `--version` | Show the version |
 | `-h`, `--help` | Show the help |
 
-Every single-letter switch works in upper case too (`-M` is the same as `-m`). Long switches are written in lower case. `https://` is assumed if the URL has no scheme. Put quotes around URLs that contain `&`.
+Every single-letter switch works in upper case too (`-M` is the same as `-m`). Long switches are written in lower case. `https://` is assumed if the URL has no scheme. A trailing `/` is ignored (`site/page/` is the same as `site/page`). Put quotes around URLs that contain `&`.
 
 ### Several pages with one login
 
 All pages of a run share one browser, so you log in once.
 
 ```powershell
-.venv\Scripts\python pagecap.py -u NAME https://site/first https://site/second
+python pagecap.py -u NAME https://site/first https://site/second
 ```
 
 ```powershell
-.venv\Scripts\python pagecap.py -u NAME -f urls.txt
+python pagecap.py -u NAME -f urls.txt
 ```
 
 In `urls.txt`, empty lines and lines starting with `#` are skipped. A page that fails does not stop the others, but a failed login does, so that a wrong password is not tried again and again.
@@ -58,7 +60,7 @@ The password and login are held in memory while pagecap runs. Nothing is saved f
 ### Manual login
 
 ```powershell
-.venv\Scripts\python pagecap.py -m https://site/page
+python pagecap.py -m https://site/page
 ```
 
 A browser window opens. Log in there, then press Enter in PowerShell. With one URL, that captures the page shown in the newest tab, named after its address. With several URLs or `-f`, it captures the whole list.
@@ -77,7 +79,7 @@ After capturing, pagecap asks (unless `-s` is given):
 The login carries over. When input is not a terminal (in a script that pipes input, say), pagecap exits instead of asking, unless `-i` or `-m` is given. Use `-s` in scripts and scheduled tasks, where nobody is there to answer:
 
 ```powershell
-.venv\Scripts\python pagecap.py -s -f urls.txt
+python pagecap.py -s -f urls.txt
 ```
 
 With `-m -s` you still press Enter once, after logging in. `-s` does not hide messages, and a password or install question is still asked if one is needed.
@@ -87,17 +89,41 @@ With `-m -s` you still press Enter once, after logging in. `-s` does not hide me
 Pages are cut off at 30,000 px unless `-n` is given.
 
 ```powershell
-.venv\Scripts\python pagecap.py -n https://site/page
+python pagecap.py -n https://site/page
 ```
 
 ```powershell
-.venv\Scripts\python pagecap.py -n 20000 https://site/page
+python pagecap.py -n 20000 https://site/page
 ```
 
 - **`-n` alone** saves the whole page as one PNG. Many viewers have trouble opening very tall pictures, and pagecap warns about it. Above 150,000 px the picture has to be joined from slices, which needs Pillow; pagecap offers to install it.
 - **`-n PX`** saves the whole page as `name-part01.png`, `name-part02.png`, and so on, each at most PX px high (at least 100). A page that fits in one chunk keeps its normal name.
 
 Even with `-n`, pagecap stops at 1,000,000 px, because some pages keep growing for as long as you scroll.
+
+### Delay and skipping
+
+`-d X` waits X seconds (decimals are fine) before each capture except the first, which is kind to servers that limit how fast you may fetch pages.
+
+`-x` skips a page if its file is already in the output folder, before the page is even loaded, so a long list can be run again to fetch only what is missing. A page saved in chunks counts as saved if any `name-partNN.png` exists. Skipped pages are reported and are not counted as failures. Without `-x`, an existing file is never overwritten but a new `-2` file is written.
+
+```powershell
+python pagecap.py -x -d 2 -s -o shots -f urls.txt
+```
+
+### Images that do not load
+
+If some images have not finished loading after 10 seconds, pagecap warns. With `-r` it also asks, before saving the page:
+
+```
+Not all images were loaded during capture. Do you want to retry (y/n)?
+```
+
+`y` loads the page again and captures it again; `n` saves it as it is. It asks for single URLs, several URLs on the command line, and lists loaded with **l** at the menu (once for each page with the problem). It never asks for the list given with `-f` when starting, or with `-s`, or when input is not a terminal: there the answer is taken to be no.
+
+### Error log
+
+With `-f` (a batch run), pagecap writes the errors of the run to `pagecap-errors-YYYYMMDD-HHMMSS.log` in the output folder, one per line: URLs that could not be used and pages that failed. No file is made if nothing went wrong, or without `-f`. Passwords are masked, and an existing log is never replaced.
 
 ### File names
 
@@ -118,6 +144,7 @@ A password given with `-p` can be seen in your shell history and the process lis
 
 - A URL that cannot be used is reported and skipped; the other pages are still captured.
 - A page that cannot be loaded (unknown host, refused connection, file download, and so on) is reported with its URL.
+- With `-f`, the errors are also written to an [error log](#error-log) in the output folder.
 - The output folder is checked before you are asked for a password.
 - Ctrl+C stops the run.
 

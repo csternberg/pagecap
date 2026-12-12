@@ -11,10 +11,12 @@ import re
 import struct
 import subprocess
 import sys
+import time
+from datetime import datetime
 import zlib
 from urllib.parse import urlsplit
 
-__version__ = "1.5.0"
+__version__ = "1.8.0"
 
 WIDTH, HEIGHT = 1280, 900
 MAX_HEIGHT = 30000          # default cut-off
@@ -181,7 +183,9 @@ def check_url(text):
         if (not host or host.startswith(".") or ".." in host
                 or re.search(r"[\s<>\"'{}|\\^`]", parts.netloc)):
             raise ValueError("not a valid address")
-    return url
+    # A trailing "/" (also at the end of a query) is ignored: the file name ignores it too.
+    stripped = url.rstrip("/")
+    return stripped if "://" in stripped and not stripped.endswith("://") else url
 
 
 def png_name(url, limit=MAX_NAME):
@@ -248,14 +252,19 @@ def read_url_file(path):
     return [line for line in lines if line and not line.startswith("#")]
 
 
-def filter_urls(texts):
-    """Return the usable URLs, each once, and whether all of them were usable."""
+def filter_urls(texts, problems=None):
+    """Return the usable URLs, each once, and whether all of them were usable.
+
+    Messages about the unusable ones are also added to the list problems, if given.
+    """
     urls, good = [], True
     for text in texts:
         try:
             url = check_url(text)
         except ValueError as error:
             warn(f"skipping {text!r}: {error}")
+            if problems is not None:
+                problems.append(f"{text}: {error}")
             good = False
             continue
         if url in urls:
@@ -343,15 +352,21 @@ def asks_for_password(playwright, url):
 
 
 def load_page_fully(page, limit):
-    """Scroll through the page down to limit. Return the page's width and height."""
+    """Scroll through the page down to limit.
+
+    Return the page's width and height, and whether some images had not finished loading.
+    """
     page.evaluate(SCROLL_JS, limit)
     settle(page)
+    incomplete = False
     try:
         page.wait_for_function(IMAGES_DONE_JS, timeout=SETTLE_TIMEOUT)
     except PlaywrightTimeout:
         warn("warning: some images had not finished loading")
-    return page.evaluate(
+        incomplete = True
+    width, height = page.evaluate(
         "() => [document.documentElement.scrollWidth, document.documentElement.scrollHeight]")
+    return width, height, incomplete
 
 
 def shoot(page, width, top, height):
@@ -392,10 +407,11 @@ def stitch(page, width, height):
 
 
 def screenshots(page, nolimit=None):
-    """Return how many PNGs the page needs, and a generator of their bytes."""
+    """Return how many PNGs the page needs, a generator of their bytes, and whether some
+    images had not finished loading."""
     unlimited, chunk = nolimit is not None, nolimit or None
     limit = RUNAWAY_HEIGHT if unlimited else MAX_HEIGHT
-    width, height = load_page_fully(page, limit)
+    width, height, incomplete = load_page_fully(page, limit)
     if height > limit:
         hint = "" if unlimited else "; use -n to get all of it"
         warn(f"warning: page is {height} px tall, cut off at {limit}{hint}")
@@ -407,14 +423,15 @@ def screenshots(page, nolimit=None):
 
     if chunk is not None and height > chunk:
         tops = range(0, height, chunk)
-        return len(tops), (shoot(page, width, top, min(chunk, height - top)) for top in tops)
+        return (len(tops),
+                (shoot(page, width, top, min(chunk, height - top)) for top in tops), incomplete)
 
     def whole():
         if height > SAFE_HEIGHT:
             yield stitch(page, width, height)
         else:
             yield shoot(page, width, 0, height)
-    return 1, whole()
+    return 1, whole(), incomplete
 
 
 def part_names(directory, name, count):
@@ -461,8 +478,14 @@ class Session:
     """
 
     def __init__(self, playwright, home, output, user=None, password=None, manual=False,
-                 nolimit=None):
+                 nolimit=None, delay=0, exclude=False, retry=False):
         self.playwright = playwright
+        self.delay = delay           # seconds to wait between captures
+        self.exclude = exclude       # skip pages whose files exist
+        self.captured_before = False
+        self.retry = retry           # offer to try again when images did not load
+        self.can_ask = False         # set by run_session(): is there someone to ask?
+        self.problems = []           # what went wrong, for the error log
         self.nolimit = nolimit       # see chunk_size()
         self.home = home        # the password is only offered to this site
         self.output = output
@@ -526,13 +549,52 @@ class Session:
             warn(f"warning: the server answered HTTP {response.status}")
         return page
 
+    def file_name(self, url):
+        room = MAX_PATH - len(os.path.abspath(self.output))
+        return png_name(url, max(32, min(MAX_NAME, room)))
+
+    def already_saved(self, url):
+        """With -x: True (after saying so) if url has been saved to the output folder."""
+        if not self.exclude or "://" not in url:
+            return False
+        stem = self.file_name(url)[:-4]
+        part = re.compile(re.escape(stem) + r"(-\d+)?-part\d+\.png", re.IGNORECASE)
+        try:
+            found = [each for each in os.listdir(self.output)
+                     if each.lower() == stem.lower() + ".png" or part.fullmatch(each)]
+        except OSError:
+            return False
+        if found:
+            warn(f"skipping {without_credentials(url)}: {found[0]} already exists")
+        return bool(found)
+
+    def wants_retry(self):
+        """With -r: ask whether to load the page again. Without anyone to ask, the answer is no."""
+        if not (self.retry and self.can_ask):
+            return False
+        while True:
+            answer = ask("Not all images were loaded during capture. Do you want to retry (y/n)? ")
+            if answer is None or answer.lower() in ("n", "no"):
+                return False
+            if answer.lower() in ("y", "yes"):
+                return True
+
+    def pause(self):
+        """With -d: wait before every capture but the first."""
+        if self.captured_before and self.delay:
+            time.sleep(self.delay)
+        self.captured_before = True
+
     def save(self, page, url):
         """Write the page to PNG files named after url, and report their names."""
         if "://" not in url:
             raise CaptureError("there is no web page to capture")
-        room = MAX_PATH - len(os.path.abspath(self.output))
-        name = png_name(url, max(32, min(MAX_NAME, room)))
-        count, images = screenshots(page, self.nolimit)
+        name = self.file_name(url)
+        count, images, incomplete = screenshots(page, self.nolimit)
+        while incomplete and self.wants_retry():
+            page.reload(wait_until="load", timeout=LOAD_TIMEOUT)
+            settle(page)
+            count, images, incomplete = screenshots(page, self.nolimit)
         names = part_names(self.output, name, count)
         if count > 1 and not names[0].startswith(name[:-4] + "-part"):
             warn(f"note: parts of {name[:-4]} already exist")
@@ -563,16 +625,22 @@ class Session:
         if self.password:
             # Playwright's messages can quote the values it typed.
             message = message.replace(self.password, "***")
+        self.problems.append(message)
         warn(message)
 
     def capture(self, url):
+        if self.already_saved(url):
+            return True
+        self.pause()
         return self.run(lambda: self.save(self.open(url), url), url)
 
     def capture_shown(self):
         def action():
             page = self.current_page()
             settle(page)
-            self.save(page, page.url)
+            if not self.already_saved(page.url):
+                self.pause()
+                self.save(page, page.url)
         return self.run(action)
 
 
@@ -635,10 +703,14 @@ def menu(session):
     return good
 
 
-def run_session(session, urls, interactive, listed, silent=False):
-    """Capture urls, then offer more. listed means a file or several URLs were given."""
+def run_session(session, urls, interactive, listed, silent=False, batch=False):
+    """Capture urls, then offer more. listed means a file or several URLs were given.
+
+    batch means the URLs came from a file (-f): nobody is asked about retries for those.
+    """
     # Without a terminal there is nobody to ask, unless -i says otherwise.
     more = not silent and (interactive or session.manual or sys.stdin.isatty())
+    session.can_ask = more and not batch
     if not session.manual:
         good = capture_all(session, urls)
     else:
@@ -651,6 +723,7 @@ def run_session(session, urls, interactive, listed, silent=False):
             return True
         good = capture_all(session, urls) if listed else session.capture_shown()
     if more:
+        session.can_ask = True      # what is typed at the menu is not a batch
         good &= menu(session)
     return good
 
@@ -664,12 +737,23 @@ def chunk_size(text):
     return int(text)
 
 
+def seconds(text):
+    """The value of -d: a number of seconds, not negative."""
+    try:
+        value = float(text)
+    except ValueError:
+        value = -1
+    if not 0 <= value < 86400:      # also rejects nan and inf
+        raise argparse.ArgumentTypeError("needs a number of seconds, 0 or more")
+    return value
+
+
 def add_default_chunk(argv):
     """Give -n its 0 where the next word is not a number, so that a URL is not taken for one."""
     result = []
     for position, word in enumerate(argv):
         result.append(word)
-        if word == "--nolimit" or re.fullmatch(r"-[hHiIsSmMvV]*[nN]", word):
+        if word == "--nolimit" or re.fullmatch(r"-[hHiIsSmMvVxXrR]*[nN]", word):
             following = argv[position + 1] if position + 1 < len(argv) else ""
             if not re.fullmatch(r"-?\d[\d.,]*(px|k)?", following):
                 result.append("0")
@@ -693,6 +777,13 @@ def build_parser():
                         help=f"do not cut pages off at {MAX_HEIGHT} px. Alone: one PNG, however "
                              "tall (it may be difficult to open). With PX: several PNG files, "
                              "each at most PX px high")
+    parser.add_argument("-d", "-D", "--delay", type=seconds, default=0, metavar="X",
+                        help="wait X seconds between captures (default: 0)")
+    parser.add_argument("-x", "-X", "--exclude", action="store_true",
+                        help="skip pages whose PNG file already exists in the output folder")
+    parser.add_argument("-r", "-R", "--retry", action="store_true",
+                        help="if some images did not load, ask whether to load the page again "
+                             "(not asked for a list given with -f: then the answer is no)")
     parser.add_argument("-s", "-S", "--silent", action="store_true",
                         help="exit after the capture or the list, without asking what next")
     parser.add_argument("-m", "-M", "--manual", action="store_true",
@@ -706,7 +797,22 @@ def build_parser():
     return parser
 
 
-def collect_urls(parser, args):
+def write_error_log(directory, problems):
+    """Write the problems of a batch run to a new file in directory. Return its path."""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    for number in range(1, 1000):
+        suffix = "" if number == 1 else f"-{number}"
+        target = os.path.join(directory, f"pagecap-errors-{stamp}{suffix}.log")
+        try:
+            with open(target, "x", encoding="utf-8") as handle:
+                handle.write("\n".join(problems) + "\n")
+            return target
+        except FileExistsError:
+            continue
+    raise OSError("too many error logs")
+
+
+def collect_urls(parser, args, problems):
     """Return the usable URLs and whether all of them were."""
     texts = list(args.urls)
     if args.file:
@@ -717,7 +823,7 @@ def collect_urls(parser, args):
     if not texts:
         parser.error("give at least one URL, or a file of URLs with -f")
 
-    return filter_urls(texts)
+    return filter_urls(texts, problems)
 
 
 def run(argv=None):
@@ -732,7 +838,8 @@ def run(argv=None):
         parser.error("-m cannot be used with -u: you log in yourself in the window")
 
     # Find the problems before asking for a password or starting a browser.
-    urls, good = collect_urls(parser, args)
+    problems = []
+    urls, good = collect_urls(parser, args, problems)
     if not urls:
         warn("no usable URL")
         return 1
@@ -756,13 +863,16 @@ def run(argv=None):
         warn("warning: http:// sends the password unencrypted")
 
     session = None
+    code = 1
     try:
         with sync_playwright() as playwright:
             session = Session(playwright, urls[0], args.output, args.user, password, args.manual,
-                              args.nolimit)
+                              args.nolimit, args.delay, args.exclude, args.retry)
             try:
                 listed = bool(args.file) or len(urls) > 1
-                good &= run_session(session, urls, args.interactive, listed, args.silent)
+                good &= run_session(session, urls, args.interactive, listed, args.silent,
+                                    bool(args.file))
+                code = 0 if good else 1
             finally:
                 if session.browser.is_connected():
                     session.browser.close()
@@ -771,8 +881,15 @@ def run(argv=None):
             session.report(error)
         else:
             warn(explain(error))
-        return 1
-    return 0 if good else 1
+    finally:
+        # Only a batch run (-f) gets an error log, and only if something went wrong.
+        problems += session.problems if session else []
+        if args.file and problems:
+            try:
+                warn(f"errors are listed in {write_error_log(args.output, problems)}")
+            except OSError as error:
+                warn(f"cannot write the error log: {error}")
+    return code
 
 
 def main(argv=None):

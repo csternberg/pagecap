@@ -9,6 +9,7 @@ Test credentials only: tester / test-pass-123.
 /settings     behind the login, has a password form that pagecap must not submit
 /autologin    logs the browser in without a form (for testing -m)
 /slowimg      a green image that takes 40 s the first time it is asked for, 1 s after that
+/rich         text, a link, and a picture with text in it (needs Pillow): for --text, --ocr, --pdf
 /forbidden    answers 403
 /download     a file download instead of a page
 """
@@ -59,6 +60,21 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/green.png":
             time.sleep(1)
             self.reply(200, solid_png((0, 255, 0)), "image/png")
+        elif path == "/rich":
+            self.reply(200, "<!doctype html><body style='margin:20px;font-family:sans-serif'>"
+                            "<h1>Rich page</h1><p>Plain paragraph text.</p>"
+                            "<p><a href='/tall1000'>A link to tall1000</a></p>"
+                            "<img src=/words.png alt='' width=400 height=100>"
+                            "<p>After the picture.</p></body>")
+        elif path == "/words.png":
+            from PIL import Image, ImageDraw, ImageFont
+            import io
+            picture = Image.new("RGB", (400, 100), "white")
+            ImageDraw.Draw(picture).text((10, 25), "HELLO OCR 12345", fill="black",
+                                         font=ImageFont.load_default(size=40))
+            data = io.BytesIO()
+            picture.save(data, "PNG")
+            self.reply(200, data.getvalue(), "image/png")
         elif path.startswith("/slowimg"):
             # the image is added after the load event, so that the page itself loads at once
             self.reply(200, "<body style='margin:0'><div style='height:200px;background:red'></div>"

@@ -28,7 +28,7 @@ python pagecap.py -s -o %TEMP%\pagecap-test http://127.0.0.1:8765/tall25000
 python pagecap.py -s -o %TEMP%\pagecap-test -u tester -p test-pass-123 http://127.0.0.1:8765/private
 ```
 
-(In PowerShell write `$env:TEMP` for `%TEMP%`.) The paths the site serves are listed at the top of the file. Open the PNG and check that the blue band is at the bottom and the green image is there. Never test with real credentials.
+(In PowerShell write `$env:TEMP` for `%TEMP%`.) `/rich` is for `-t -c -e` (it needs Pillow). The paths the site serves are listed at the top of the file. Open the PNG and check that the blue band is at the bottom and the green image is there. Never test with real credentials.
 
 Prompts can be driven by piping answers in. The menu only appears for piped input with `-i` or `-m`.
 
@@ -42,6 +42,7 @@ To test `-r`, use `/slowimg` with `-r -i` and pipe in `y` (or `n`) and then `q`.
 - `-x` (`Session.already_saved()`) is checked before the page is loaded; `-d` (`Session.pause()`) waits before every capture but the first.
 - With `-f`, `Session.report()` and `filter_urls()` collect problems and `run()` writes them with `write_error_log()`.
 - `#Switches` lines in a list file are read by `plan_list()`/`list_switches()`, which reuse `build_parser()` (with `QuietParser`) and give each URL an `Options`; `capture_all()` applies them. All switches count except `-m`; `-s` and `-i` only on the last line of the main list. `Session.apply()` also swaps output folder and login (a new context, so the password goes only to the first URL after the line); `Options.output` and `.login` are `None` for "as started". Passwords are masked in messages (`secrets_in()`).
+- `-t`, `-c` and `-e` write `.txt`/`.pdf` files next to the PNG from `Session.save_extras()`, after the PNG is saved, so a failure there leaves the PNG. `-c` implies `-t` (`options_from()`): `page_text()` marks the images in the DOM, reads each with `locator.screenshot()` and RapidOCR (`ocr_engine()`, offered for installation like Pillow) and puts the text in place of the marker. `page_pdf()` uses `page.pdf()` (headless only, so not with `-m`), screen media, and `NO_LINKS_JS` for `-l`; Chromium caps a PDF page at about 200 in, hence `MAX_PDF_PAGE`.
 - `check_url()` drops a trailing `/`, also at the end of a query.
 - `screenshots()` scrolls first so lazy content loads, then returns one PNG or several chunks. Without `-n` it cuts off at `MAX_HEIGHT`.
 - Chromium renders a single screenshot wrongly, without an error, somewhere above 150,000 px (`SAFE_HEIGHT`) and below 342,000 px. Above `SAFE_HEIGHT`, `stitch()` joins slices into one PNG. Pillow is only needed there, and is offered for installation on demand.
@@ -69,7 +70,3 @@ To test `-r`, use `/slowimg` with `-r -i` and pipe in `y` (or `n`) and then `q`.
 - Expanding panels that scroll inside a page.
 - Dismissing cookie banners.
 - Two-step login forms with `-u`.
-- Optional outputs, each an extra file next to the PNG, with any new library offered for installation on demand like Pillow (no new required dependency):
-  - `--pdf`: `page.pdf()` from Playwright (Chromium, headless). Real text and clickable links; use `emulate_media(media="screen")` and `print_background`. Links cannot be switched off in Chromium, so for "no links" remove the `href` attributes by script before printing or strip the link annotations afterwards (`pypdf`/`pikepdf`). Chromium limits the page size to about 200 in, so pages taller than that need several PDF pages.
-  - `--text`: the page's text from the DOM (`inner_text()`), saved as a `.txt` file. No OCR needed.
-  - `--ocr`: for pages with text inside images that `--text` misses. It implies `--text`: first the DOM text, then OCR of the images only, not of the whole screenshot (that would repeat the DOM text, and very tall pictures are too big for OCR engines). Take the `<img>` elements (and perhaps CSS backgrounds), skip tiny or decorative ones, OCR each and put the result at its place in the text, marked as image text. Candidates: RapidOCR (pip only), pytesseract (needs the Tesseract program).

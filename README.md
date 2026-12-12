@@ -28,6 +28,10 @@ This writes `en.wikipedia.org-wiki-Screenshot.png` to the current directory. Exi
 | `-o`, `--output` | Folder for the PNG files, created if needed (default: current folder) |
 | `-n`, `--nolimit` `[PX]` | Capture pages taller than 30,000 px, as one PNG or in chunks |
 | `-w`, `--width` `PX` | Width of the browser window in pixels, 100 to 10000 (default: 1200) |
+| `-t`, `--text` | Also save the text of the page as a `.txt` file |
+| `-c`, `--ocr` | Like `--text`, and also read the text inside the images |
+| `-e`, `--pdf` | Also save a PDF of the page, with its text and links |
+| `-l`, `--nolinks` | Leave the links out of the PDF |
 | `-d`, `--delay` `X` | Wait X seconds between captures (default: 0) |
 | `-x`, `--exclude` | Skip pages whose PNG file already exists in the output folder |
 | `-r`, `--retry` | If some images did not load, ask whether to load the page again |
@@ -101,6 +105,20 @@ python pagecap.py -n 20000 https://site/page
 - **`-n PX`** saves the whole page as `name-part01.png`, `name-part02.png`, and so on, each at most PX px high (at least 100). A page that fits in one chunk keeps its normal name.
 
 Even with `-n`, pagecap stops at 1,000,000 px, because some pages keep growing for as long as you scroll.
+
+### Text, OCR and PDF
+
+These add files next to the PNG, named the same (`name.txt`, `name.pdf`). Existing files are never overwritten, as for PNG files. A page saved in chunks still gets one text file and one PDF.
+
+- **`-t`** saves the text of the page exactly as the browser has it, without OCR.
+- **`-c`** is for pages with text inside pictures that `-t` does not give. It saves the text, and then reads each picture on the page that is big enough to hold text (at least 40 px, at most 100 per page) and puts what it finds at the picture's place, as `[image text: name]`. It uses [RapidOCR](https://pypi.org/project/rapidocr-onnxruntime/), which pagecap offers to install the first time. It reads the pictures one by one, not the whole screenshot, so a very tall page is no problem. The text is read as Chinese and English; other languages come out less well.
+- **`-e`** saves a PDF made by the browser itself, so its text can be selected and its links can be clicked. It looks like the page on a screen, not like a printout. A page taller than about 18,000 px is cut into several PDF pages. `-l` leaves the links out (they look the same but cannot be clicked). The PDF cannot be made with `-m`, where you have a browser window of your own.
+
+If one of these fails, the PNG is still saved, and the error is reported (and logged, with `-f`).
+
+```powershell
+python pagecap.py -t -e https://site/page
+```
 
 ### Delay and skipping
 
@@ -180,4 +198,4 @@ The exit code is 0 when everything was captured, 1 when something failed, 2 for 
 - Cookie banners and popups appear in the picture.
 - Panels that scroll inside the page are not expanded, only the page itself.
 - Some sites block automated browsers, also with `-m`.
-- The PNG is a picture: its text cannot be selected or searched.
+- The PNG is a picture: its text cannot be selected or searched. Use `-t`, `-c` or `-e` for that.

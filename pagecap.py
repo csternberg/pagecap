@@ -18,7 +18,7 @@ from datetime import datetime
 import zlib
 from urllib.parse import urlsplit
 
-__version__ = "1.12.0"
+__version__ = "2.0.0"
 
 WIDTH, HEIGHT = 1200, 900   # default page width, and the window height
 MIN_WIDTH, MAX_WIDTH = 100, 10000
@@ -26,6 +26,9 @@ MAX_HEIGHT = 30000          # default cut-off
 SAFE_HEIGHT = 150000        # Chromium renders one screenshot correctly at least this far
 RUNAWAY_HEIGHT = 1000000    # even without a limit, stop pages that never end
 MIN_CHUNK = 100
+MIN_OCR_SIZE = 40           # px; smaller images are icons, not text
+MAX_OCR_IMAGES = 100        # per page
+MAX_PDF_PAGE = 18000        # px; Chromium cannot make a PDF page taller than about 200 in
 MAX_NAME = 200              # characters, before ".png"
 MAX_PATH = 240              # keeps clear of the Windows limit of 260
 LOAD_TIMEOUT = 60000        # milliseconds
@@ -36,12 +39,13 @@ SHOT_TIMEOUT = 180000
 # A visible scrollbar would take 15 px off the width of the page.
 BROWSER_ARGS = ["--hide-scrollbars"]
 
+INSTALL_OCR = [sys.executable, "-m", "pip", "install", "rapidocr_onnxruntime"]
 INSTALL_PACKAGE = [sys.executable, "-m", "pip", "install", "playwright>=1.40"]
 INSTALL_PILLOW = [sys.executable, "-m", "pip", "install", "Pillow"]
 INSTALL_BROWSER = [sys.executable, "-m", "playwright", "install", "chromium"]
 
 # The settings that a "#Switches" line in a list file can change.
-Options = namedtuple("Options", "delay exclude nolimit retry width output login")
+Options = namedtuple("Options", "delay exclude nolimit retry width output login pdf text ocr links")
 SWITCHES_LINE = re.compile(r"#switches(\s|$)", re.IGNORECASE)
 
 # Names Windows reserves for devices, whatever the extension.
@@ -78,6 +82,36 @@ SCROLL_JS = """async (maxHeight) => {
     window.scrollTo({top: 0, behavior: 'instant'});
     await pause();
 }"""
+
+# The text of the page. With images, a marker is put after each image big enough to hold
+# text, so that the text found in it can be put at the right place; the markers are removed again.
+TEXT_JS = """([withImages, minSize, maxImages]) => {
+    const marks = [], images = [];
+    if (withImages) {
+        [...document.images].forEach((img, index) => {
+            const box = img.getBoundingClientRect();
+            if (images.length >= maxImages || !img.complete || !img.naturalWidth
+                    || box.width < minSize || box.height < minSize
+                    || getComputedStyle(img).visibility === 'hidden') return;
+            const mark = document.createElement('div');
+            mark.textContent = '@@IMAGE' + images.length + '@@';
+            img.after(mark);
+            marks.push(mark);
+            images.push({index: index, alt: img.alt || '', src: img.currentSrc || img.src});
+        });
+    }
+    const text = document.body ? document.body.innerText : '';
+    marks.forEach(mark => mark.remove());
+    return {text: text, images: images};
+}"""
+
+# Without links in the PDF: links keep their looks but cannot be clicked.
+NO_LINKS_JS = """() => document.querySelectorAll('a[href]').forEach(a => {
+    const style = getComputedStyle(a);
+    a.style.color = style.color;
+    a.style.textDecoration = style.textDecoration;
+    a.removeAttribute('href');
+})"""
 
 IMAGES_DONE_JS = "() => [...document.images].every(img => img.complete)"
 
@@ -288,6 +322,12 @@ def filter_urls(texts, problems=None):
     return urls, good
 
 
+def options_from(given, output=None, login=None):
+    """The Options that the switches in given stand for. --ocr includes --text."""
+    return Options(given.delay, given.exclude, given.nolimit, given.retry, given.width,
+                   output, login, given.pdf, given.text or given.ocr, given.ocr, given.links)
+
+
 Parsed = namedtuple("Parsed", "options silent interactive urls file")
 
 
@@ -352,8 +392,7 @@ def list_switches(line, manual):
                              f"{error.strerror or error}") from None
     # As if pagecap had been started with just these switches. The output folder and the login
     # are those of the start unless the line gives others.
-    options = Options(given.delay, given.exclude, given.nolimit, given.retry, given.width,
-                      given.output, login)
+    options = options_from(given, given.output, login)
     return Parsed(options, given.silent, given.interactive, given.urls, given.file)
 
 
@@ -558,6 +597,72 @@ def stitch(page, width, height):
             + png_chunk(b"IDAT", b"".join(data)) + png_chunk(b"IEND", b""))
 
 
+# The OCR engine, once loaded, and whether it was found to be unavailable.
+OCR_ENGINE = None
+OCR_UNAVAILABLE = False
+
+
+def ocr_engine():
+    """The OCR engine (RapidOCR), offering to install it. None if there is none."""
+    global OCR_ENGINE, OCR_UNAVAILABLE
+    if OCR_ENGINE or OCR_UNAVAILABLE:
+        return OCR_ENGINE
+    for attempt in (1, 2):
+        try:
+            module = importlib.import_module("rapidocr_onnxruntime")
+        except ImportError:
+            if attempt == 2 or not offer_install("the OCR package 'rapidocr_onnxruntime'",
+                                                 INSTALL_OCR):
+                OCR_UNAVAILABLE = True
+                warn("warning: no OCR; only the text of the page is saved")
+                return None
+            importlib.invalidate_caches()
+        else:
+            OCR_ENGINE = module.RapidOCR()
+            return OCR_ENGINE
+
+
+def ocr_text(engine, png):
+    """The text found in a picture, one line per line of text."""
+    found, _ = engine(png)
+    return "\n".join(line[1] for line in found or [])
+
+
+def page_text(page, ocr=False):
+    """The text of the page; with ocr, the text found in its images is put in at their places."""
+    engine = ocr_engine() if ocr else None
+    data = page.evaluate(TEXT_JS, [engine is not None, MIN_OCR_SIZE, MAX_OCR_IMAGES])
+    text = data["text"]
+    for number, image in enumerate(data["images"]):
+        found = ""
+        try:
+            png = page.locator("img").nth(image["index"]).screenshot(timeout=15000)
+            found = ocr_text(engine, png)
+        except (PlaywrightError, OSError, ValueError, RuntimeError) as error:
+            warn(f"warning: no OCR of {image['src'][:80]}: {explain(error)}")
+        label = image["alt"] or os.path.basename(urlsplit(image["src"]).path) or "image"
+        block = f"[image text: {label}]\n{found}" if found.strip() else ""
+        marker = f"@@IMAGE{number}@@"
+        if marker in text:
+            text = text.replace(marker, block)
+        elif block:
+            text += "\n\n" + block
+    return text
+
+
+def page_pdf(page, links=True):
+    """A PDF of the page as the browser shows it on a screen. Pages taller than Chromium allows
+    in one PDF page are cut into several."""
+    width, height = page.evaluate(
+        "() => [document.documentElement.scrollWidth, document.documentElement.scrollHeight]")
+    page.emulate_media(media="screen")
+    if not links:
+        page.evaluate(NO_LINKS_JS)
+    return page.pdf(width=f"{width}px", height=f"{min(height + 2, MAX_PDF_PAGE)}px",
+                    print_background=True,
+                    margin={"top": "0", "bottom": "0", "left": "0", "right": "0"})
+
+
 def screenshots(page, nolimit=None):
     """Return how many PNGs the page needs, a generator of their bytes, and whether some
     images had not finished loading."""
@@ -630,10 +735,10 @@ class Session:
     """
 
     def __init__(self, playwright, home, output, user=None, password=None, manual=False,
-                 nolimit=None, delay=0, exclude=False, retry=False, width=WIDTH):
+                 base=None):
         self.playwright = playwright
         # None for output and login means "as the run was started".
-        self.base = Options(delay, exclude, nolimit, retry, width, None, None)
+        self.base = base
         self.base_output = output
         self.base_login = (user, password) if user is not None else None
         self.base_home = home
@@ -668,6 +773,8 @@ class Session:
         self.nolimit = options.nolimit   # see chunk_size()
         self.retry = options.retry       # offer to try again when images did not load
         self.width = options.width       # page width in pixels
+        self.pdf, self.text, self.ocr, self.links = (options.pdf, options.text, options.ocr,
+                                                    options.links)
         self.output = options.output or self.base_output
         login = options.login or self.base_login
         if login != ((self.user, self.password) if self.user is not None else None):
@@ -777,11 +884,41 @@ class Session:
         names = part_names(self.output, name, count)
         if count > 1 and not names[0].startswith(name[:-4] + "-part"):
             warn(f"note: parts of {name[:-4]} already exist")
+        targets = []
         for each, image in zip(names, images):
             target = write_png(self.output, each, image)
             if os.path.basename(target) != each:
                 warn(f"note: {each} already exists")
             print(os.path.normpath(target))
+            targets.append(target)
+        # One text file and one PDF for the page, even if the PNG came in parts.
+        stem = os.path.basename(targets[0])[:-4] if count == 1 else name[:-4]
+        self.save_extras(page, stem)
+
+    def save_extras(self, page, stem):
+        """Write the text file and the PDF that were asked for next to the PNG files."""
+        failed = []
+        if self.text:
+            try:
+                self.write_extra(stem + ".txt",
+                                 (page_text(page, self.ocr).rstrip() + "\n").encode("utf-8"))
+            except (PlaywrightError, OSError) as error:
+                failed.append(f"the text file: {explain(error)}")
+        if self.pdf:
+            try:
+                if self.manual:
+                    raise CaptureError("a PDF cannot be made in the browser window of -m")
+                self.write_extra(stem + ".pdf", page_pdf(page, self.links))
+            except (PlaywrightError, OSError, CaptureError) as error:
+                failed.append(f"the PDF: {explain(error)}")
+        if failed:
+            raise CaptureError("the PNG was saved, but " + "; ".join(failed))
+
+    def write_extra(self, name, data):
+        target = write_png(self.output, name, data)
+        if os.path.basename(target) != name:
+            warn(f"note: {name} already exists")
+        print(os.path.normpath(target))
 
     def run(self, action, url=None):
         """Do one capture. Report failure and return False, so the rest can go on."""
@@ -961,7 +1098,7 @@ def add_default_chunk(argv):
     result = []
     for position, word in enumerate(argv):
         result.append(word)
-        if word == "--nolimit" or re.fullmatch(r"-[hHiIsSmMvVxXrR]*[nN]", word):
+        if word == "--nolimit" or re.fullmatch(r"-[hHiIsSmMvVxXrReEtTcClL]*[nN]", word):
             following = argv[position + 1] if position + 1 < len(argv) else ""
             if not re.fullmatch(r"-?\d[\d.,]*(px|k)?", following):
                 result.append("0")
@@ -996,6 +1133,15 @@ def build_parser(parser_class=argparse.ArgumentParser):
                         help="wait X seconds between captures (default: 0)")
     parser.add_argument("-w", "-W", "--width", type=pixels, default=WIDTH, metavar="PX",
                         help=f"width of the browser window in pixels (default: {WIDTH})")
+    parser.add_argument("-e", "-E", "--pdf", action="store_true",
+                        help="also save a PDF of the page, with its text and links")
+    parser.add_argument("-l", "-L", "--nolinks", dest="links", action="store_false",
+                        help="leave the links out of the PDF")
+    parser.add_argument("-t", "-T", "--text", action="store_true",
+                        help="also save the text of the page, as a .txt file")
+    parser.add_argument("-c", "-C", "--ocr", action="store_true",
+                        help="like --text, and also read the text inside the images "
+                             "(uses RapidOCR, offered for installation)")
     parser.add_argument("-x", "-X", "--exclude", action="store_true",
                         help="skip pages whose PNG file already exists in the output folder")
     parser.add_argument("-r", "-R", "--retry", action="store_true",
@@ -1042,7 +1188,7 @@ def collect_urls(parser, args, problems):
     if not texts and not [line for line in lines if not SWITCHES_LINE.match(line)]:
         parser.error("give at least one URL, or a file of URLs with -f")
 
-    base = Options(args.delay, args.exclude, args.nolimit, args.retry, args.width, None, None)
+    base = options_from(args)
     seen = (os.path.normcase(os.path.realpath(args.file)),) if args.file else ()
     pairs, silent, interactive = plan_list(lines, base, problems, args.manual, seen)
     urls, options, good = filter_pairs([(text, base) for text in texts] + pairs, problems)
@@ -1090,7 +1236,7 @@ def run(argv=None):
     try:
         with sync_playwright() as playwright:
             session = Session(playwright, urls[0], args.output, args.user, password, args.manual,
-                              args.nolimit, args.delay, args.exclude, args.retry, args.width)
+                              options_from(args))
             try:
                 listed = bool(args.file) or len(urls) > 1
                 good &= run_session(session, urls, args.interactive or list_interactive, listed,

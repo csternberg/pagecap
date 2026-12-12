@@ -18,7 +18,7 @@ from datetime import datetime
 import zlib
 from urllib.parse import urlsplit
 
-__version__ = "2.0.1"
+__version__ = "2.1.0"
 
 WIDTH, HEIGHT = 1200, 900   # default page width, and the window height
 MIN_WIDTH, MAX_WIDTH = 100, 10000
@@ -45,7 +45,7 @@ INSTALL_PILLOW = [sys.executable, "-m", "pip", "install", "Pillow"]
 INSTALL_BROWSER = [sys.executable, "-m", "playwright", "install", "chromium"]
 
 # The settings that a "#Switches" line in a list file can change.
-Options = namedtuple("Options", "delay exclude nolimit retry width output login pdf text ocr links")
+Options = namedtuple("Options", "delay exclude nolimit retry width output login pdf text ocr links image")
 SWITCHES_LINE = re.compile(r"#switches(\s|$)", re.IGNORECASE)
 
 # Names Windows reserves for devices, whatever the extension.
@@ -325,7 +325,7 @@ def filter_urls(texts, problems=None):
 def options_from(given, output=None, login=None):
     """The Options that the switches in given stand for. --ocr includes --text."""
     return Options(given.delay, given.exclude, given.nolimit, given.retry, given.width,
-                   output, login, given.pdf, given.text or given.ocr, given.ocr, given.links)
+                   output, login, given.pdf, given.text or given.ocr, given.ocr, given.links, given.image)
 
 
 Parsed = namedtuple("Parsed", "options silent interactive urls file")
@@ -663,12 +663,14 @@ def page_pdf(page, links=True):
                     margin={"top": "0", "bottom": "0", "left": "0", "right": "0"})
 
 
-def screenshots(page, nolimit=None):
+def screenshots(page, nolimit=None, png=True):
     """Return how many PNGs the page needs, a generator of their bytes, and whether some
     images had not finished loading."""
     unlimited, chunk = nolimit is not None, nolimit or None
     limit = RUNAWAY_HEIGHT if unlimited else MAX_HEIGHT
     width, height, incomplete = load_page_fully(page, limit)
+    if not png:
+        return 0, iter(()), incomplete
     if height > limit:
         hint = "" if unlimited else "; use -n to get all of it"
         warn(f"warning: page is {height} px tall, cut off at {limit}{hint}")
@@ -775,6 +777,8 @@ class Session:
         self.width = options.width       # page width in pixels
         self.pdf, self.text, self.ocr, self.links = (options.pdf, options.text, options.ocr,
                                                     options.links)
+        # -t, -c and -e replace the PNG, unless -g asks for it as well.
+        self.png = options.image or not (options.pdf or options.text)
         self.output = options.output or self.base_output
         login = options.login or self.base_login
         if login != ((self.user, self.password) if self.user is not None else None):
@@ -845,9 +849,11 @@ class Session:
             return False
         stem = self.file_name(url)[:-4]
         part = re.compile(re.escape(stem) + r"(-\d+)?-part\d+\.png", re.IGNORECASE)
+        wanted = {stem.lower() + extension for extension, used in
+                  ((".png", self.png), (".pdf", self.pdf), (".txt", self.text)) if used}
         try:
             found = [each for each in os.listdir(self.output)
-                     if each.lower() == stem.lower() + ".png" or part.fullmatch(each)]
+                     if each.lower() in wanted or (self.png and part.fullmatch(each))]
         except OSError:
             return False
         if found:
@@ -876,11 +882,14 @@ class Session:
         if "://" not in url:
             raise CaptureError("there is no web page to capture")
         name = self.file_name(url)
-        count, images, incomplete = screenshots(page, self.nolimit)
+        count, images, incomplete = screenshots(page, self.nolimit, self.png)
         while incomplete and self.wants_retry():
             page.reload(wait_until="load", timeout=LOAD_TIMEOUT)
             settle(page)
-            count, images, incomplete = screenshots(page, self.nolimit)
+            count, images, incomplete = screenshots(page, self.nolimit, self.png)
+        if not self.png:
+            self.save_extras(page, name[:-4])
+            return
         names = part_names(self.output, name, count)
         if count > 1 and not names[0].startswith(name[:-4] + "-part"):
             warn(f"note: parts of {name[:-4]} already exist")
@@ -1111,7 +1120,7 @@ def add_default_chunk(argv):
     result = []
     for position, word in enumerate(argv):
         result.append(word)
-        if word == "--nolimit" or re.fullmatch(r"-[hHiIsSmMvVxXrReEtTcClL]*[nN]", word):
+        if word == "--nolimit" or re.fullmatch(r"-[hHiIsSmMvVxXrReEtTcClLgG]*[nN]", word):
             following = argv[position + 1] if position + 1 < len(argv) else ""
             if not re.fullmatch(r"-?\d[\d.,]*(px|k)?", following):
                 result.append("0")
@@ -1146,6 +1155,9 @@ def build_parser(parser_class=argparse.ArgumentParser):
                         help="wait X seconds between captures (default: 0)")
     parser.add_argument("-w", "-W", "--width", type=pixels, default=WIDTH, metavar="PX",
                         help=f"width of the browser window in pixels (default: {WIDTH})")
+    parser.add_argument("-g", "-G", "--image", action="store_true",
+                        help="with -t, -c or -e: save the PNG as well (without them it is always "
+                             "saved)")
     parser.add_argument("-e", "-E", "--pdf", action="store_true",
                         help="also save a PDF of the page, with its text and links")
     parser.add_argument("-l", "-L", "--nolinks", dest="links", action="store_false",

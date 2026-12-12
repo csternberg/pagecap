@@ -28,6 +28,7 @@ This writes `en.wikipedia.org-wiki-Screenshot.png` to the current directory. Exi
 | `-o`, `--output` | Folder for the PNG files, created if needed (default: current folder) |
 | `-n`, `--nolimit` `[PX]` | Capture pages taller than 30,000 px, as one PNG or in chunks |
 | `-w`, `--width` `PX` | Width of the browser window in pixels, 100 to 10000 (default: 1200) |
+| `-g`, `--image` | With `-t`, `-c` or `-e`: save the PNG as well |
 | `-t`, `--text` | Also save the text of the page as a `.txt` file |
 | `-c`, `--ocr` | Like `--text`, and also read the text inside the images |
 | `-e`, `--pdf` | Also save a PDF of the page, with its text and links |
@@ -108,13 +109,13 @@ Even with `-n`, pagecap stops at 1,000,000 px, because some pages keep growing f
 
 ### Text, OCR and PDF
 
-These add files next to the PNG, named the same (`name.txt`, `name.pdf`). Existing files are never overwritten, as for PNG files. A page saved in chunks still gets one text file and one PDF.
+These add files named like the PNG (`name.txt`, `name.pdf`). When any of them is given, the PNG is **not** saved unless you also give `-g` (`--image`); without them the PNG is always saved. (`-i` was already taken by `--interactive`.) Existing files are never overwritten, as for PNG files. A page saved in chunks still gets one text file and one PDF. With `-x`, a page is skipped if any file it would write already exists.
 
 - **`-t`** saves the text of the page exactly as the browser has it, without OCR.
 - **`-c`** is for pages with text inside pictures that `-t` does not give. It saves the text, and then reads each picture on the page that is big enough to hold text (at least 40 px, at most 100 per page) and puts what it finds at the picture's place, as `[image text: name]`. It uses [RapidOCR](https://pypi.org/project/rapidocr-onnxruntime/), which pagecap offers to install the first time. It reads the pictures one by one, not the whole screenshot, so a very tall page is no problem. The text is read as Chinese and English; other languages come out less well.
 - **`-e`** saves a PDF made by the browser itself, so its text can be selected and its links can be clicked. It looks like the page on a screen, not like a printout. A page taller than about 18,000 px is cut into several PDF pages. `-l` leaves the links out (they look the same but cannot be clicked). With `-m`, Chromium cannot print from the window you log in in, so pagecap opens the page again in a hidden browser that has your login cookies (kept in memory) and prints that. A page whose content depends on what you did in the window (a form you filled in, say) may therefore differ from what you see.
 
-If one of these fails, the PNG is still saved, and the error is reported (and logged, with `-f`).
+If one of these fails, the PNG (if one is saved) is kept, and the error is reported (and logged, with `-f`).
 
 ```powershell
 python pagecap.py -t -e https://site/page

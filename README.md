@@ -27,6 +27,7 @@ This writes `en.wikipedia.org-wiki-Screenshot.png` to the current directory. Exi
 | `-f`, `--file` | Text file with one URL per line |
 | `-o`, `--output` | Folder for the PNG files, created if needed (default: current folder) |
 | `-n`, `--nolimit` `[PX]` | Capture pages taller than 30,000 px, as one PNG or in chunks |
+| `-w`, `--width` `PX` | Width of the browser window in pixels, 100 to 10000 (default: 1200) |
 | `-d`, `--delay` `X` | Wait X seconds between captures (default: 0) |
 | `-x`, `--exclude` | Skip pages whose PNG file already exists in the output folder |
 | `-r`, `--retry` | If some images did not load, ask whether to load the page again |
@@ -51,7 +52,7 @@ python pagecap.py -u NAME https://site/first https://site/second
 python pagecap.py -u NAME -f urls.txt
 ```
 
-In `urls.txt`, empty lines and lines starting with `#` are skipped. A page that fails does not stop the others, but a failed login does, so that a wrong password is not tried again and again.
+In `urls.txt`, empty lines and lines starting with `#` are skipped (except [`#Switches`](#switches-inside-a-list-file) lines). A page that fails does not stop the others, but a failed login does, so that a wrong password is not tried again and again.
 
 The password is only offered to the site of the first URL (and its parent or sub domains). Pages elsewhere are captured as a visitor sees them.
 
@@ -63,7 +64,7 @@ The password and login are held in memory while pagecap runs. Nothing is saved f
 python pagecap.py -m https://site/page
 ```
 
-A browser window opens. Log in there, then press Enter in PowerShell. With one URL, that captures the page shown in the newest tab, named after its address. With several URLs or `-f`, it captures the whole list.
+A browser window opens. Log in there, then press Enter in PowerShell. With one URL, that captures the page shown in the newest tab, named after its address. With several URLs or `-f`, it captures the whole list. Instead of Enter you can type **l** and the name of a [list file](#switches-inside-a-list-file) to capture that list with the login you just made, or **q** to quit.
 
 Use `-m` for two-step logins, single sign-on and one-time codes.
 
@@ -111,6 +112,29 @@ Even with `-n`, pagecap stops at 1,000,000 px, because some pages keep growing f
 python pagecap.py -x -d 2 -s -o shots -f urls.txt
 ```
 
+### Switches inside a list file
+
+A line starting with `#Switches` gives switches for the lines below it, as if pagecap had been started with just those switches:
+
+```
+https://site/a
+#Switches -x -d 5
+https://site/b
+https://site/c
+#Switches
+https://site/d
+#Switches -s
+https://site/e
+```
+
+- `a` and `d` use the switches pagecap was started with. `b` and `c` are captured with `-x -d 5` (the start switches are not added to these, so the delay is 0 if `-d` is not repeated; only the output folder and login are kept).
+- `#Switches` alone goes back to the switches pagecap was started with.
+- All switches work on a `#Switches` line, except `-m`, which is ignored (the browser is chosen when pagecap starts). The same goes for a list given with `-f` when starting, one loaded with **l** at the menu, and one loaded at the first prompt with `-m`.
+- `-o`, `-u` and `-p` keep the values from the start unless the line gives others. With `-u`, a new browser session is started for these lines, and the password is only offered to the site of the first URL after it (as at the start). Without `-p` you are asked for the password when the file is read, before anything is captured. With `-m` on the start line, `-u` and `-p` are ignored, since you log in yourself.
+- URLs on a `#Switches` line are captured first, with that line's switches. `-f FILE` reads another list at that place (a list that includes itself is skipped); it is processed with the line's switches, and goes back to them when it ends.
+- `-s` and `-i` only count on the last `#Switches` line of the main list, so that they cannot end the batch early. With `-s` pagecap exits after the list instead of asking what next; with `-i` it asks what next even if input is not a terminal.
+- A `#Switches` line that cannot be read is reported (passwords left out) (and goes in the error log) and the lines below keep the previous switches. Other lines starting with `#` are comments.
+
 ### Images that do not load
 
 If some images have not finished loading after 10 seconds, pagecap warns. With `-r` it also asks, before saving the page:
@@ -152,7 +176,7 @@ The exit code is 0 when everything was captured, 1 when something failed, 2 for 
 
 ## Limits
 
-- Pages are rendered 1280 pixels wide, and cut off at 30,000 pixels high unless `-n` is given.
+- Pages are rendered 1200 pixels wide unless `-w` is given, and cut off at 30,000 pixels high unless `-n` is given.
 - Cookie banners and popups appear in the picture.
 - Panels that scroll inside the page are not expanded, only the page itself.
 - Some sites block automated browsers, also with `-m`.

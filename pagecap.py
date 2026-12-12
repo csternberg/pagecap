@@ -2,6 +2,7 @@
 """pagecap - save a whole web page, including the parts below the fold, as one PNG."""
 
 import argparse
+import contextlib
 import getpass
 import hashlib
 import importlib
@@ -12,13 +13,15 @@ import struct
 import subprocess
 import sys
 import time
+from collections import namedtuple
 from datetime import datetime
 import zlib
 from urllib.parse import urlsplit
 
-__version__ = "1.8.0"
+__version__ = "1.12.0"
 
-WIDTH, HEIGHT = 1280, 900
+WIDTH, HEIGHT = 1200, 900   # default page width, and the window height
+MIN_WIDTH, MAX_WIDTH = 100, 10000
 MAX_HEIGHT = 30000          # default cut-off
 SAFE_HEIGHT = 150000        # Chromium renders one screenshot correctly at least this far
 RUNAWAY_HEIGHT = 1000000    # even without a limit, stop pages that never end
@@ -30,9 +33,16 @@ SETTLE_TIMEOUT = 10000
 LOGIN_TIMEOUT = 15000
 SHOT_TIMEOUT = 180000
 
+# A visible scrollbar would take 15 px off the width of the page.
+BROWSER_ARGS = ["--hide-scrollbars"]
+
 INSTALL_PACKAGE = [sys.executable, "-m", "pip", "install", "playwright>=1.40"]
 INSTALL_PILLOW = [sys.executable, "-m", "pip", "install", "Pillow"]
 INSTALL_BROWSER = [sys.executable, "-m", "playwright", "install", "chromium"]
+
+# The settings that a "#Switches" line in a list file can change.
+Options = namedtuple("Options", "delay exclude nolimit retry width output login")
+SWITCHES_LINE = re.compile(r"#switches(\s|$)", re.IGNORECASE)
 
 # Names Windows reserves for devices, whatever the extension.
 RESERVED_NAMES = re.compile(r"(?i)^(con|prn|aux|nul|com\d|lpt\d)(\.|$)")
@@ -142,12 +152,12 @@ def load_playwright():
 def launch_browser(playwright, headless):
     """Start Chromium, offering to download it if it is missing."""
     try:
-        return playwright.chromium.launch(headless=headless)
+        return playwright.chromium.launch(headless=headless, args=BROWSER_ARGS)
     except PlaywrightError as error:
         message = str(error)
         if "Executable doesn't exist" in message:
             if offer_install("the Chromium browser that Playwright uses", INSTALL_BROWSER):
-                return playwright.chromium.launch(headless=headless)
+                return playwright.chromium.launch(headless=headless, args=BROWSER_ARGS)
             raise FatalError("cannot go on without the browser") from error
         if "missing dependencies" in message:
             raise FatalError("the system lacks libraries that Chromium needs; run:\n"
@@ -240,7 +250,10 @@ def write_png(directory, name, image):
 
 
 def read_url_file(path):
-    """One URL per line. Empty lines and lines starting with # are skipped."""
+    """One URL per line. Empty lines and comments (lines starting with #) are skipped.
+
+    "#Switches" lines are kept; see plan_list().
+    """
     with open(path, "rb") as handle:
         data = handle.read()
     # Windows PowerShell's ">" writes UTF-16.
@@ -249,7 +262,8 @@ def read_url_file(path):
     if "\0" in text:
         raise ValueError("it is not a text file")
     lines = [line.strip() for line in text.splitlines()]
-    return [line for line in lines if line and not line.startswith("#")]
+    return [line for line in lines
+            if line and (not line.startswith("#") or SWITCHES_LINE.match(line))]
 
 
 def filter_urls(texts, problems=None):
@@ -272,6 +286,144 @@ def filter_urls(texts, problems=None):
         else:
             urls.append(url)
     return urls, good
+
+
+Parsed = namedtuple("Parsed", "options silent interactive urls file")
+
+
+def secrets_in(words):
+    """The passwords a list of switches seems to contain, so that messages can leave them out."""
+    found = []
+    for position, word in enumerate(words):
+        following = words[position + 1] if position + 1 < len(words) else None
+        if re.fullmatch(r"-[a-zA-Z]*[pP]|--password", word) and following:
+            found.append(following)
+        elif word.startswith("--password="):
+            found.append(word.split("=", 1)[1])
+        elif re.fullmatch(r"-[pP].+", word):
+            found.append(word[2:])
+    return found
+
+
+def list_switches(line, manual):
+    """Read a "#Switches" line. Raises ValueError, without the password in it, if it is wrong.
+
+    -m is ignored, and -u and -p when the browser is one that the user logs in to by hand.
+    """
+    words = line.split()[1:]
+    if not words:
+        return Parsed(None, False, False, [], None)     # None: as the run was started
+    secrets = secrets_in(words)
+    parser = build_parser(QuietParser)
+    parser.set_defaults(output=None)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            given = parser.parse_intermixed_args(add_default_chunk(words))
+    except SystemExit:
+        raise ValueError("these switches cannot be used here") from None
+    except ValueError as error:
+        message = str(error)
+        for secret in secrets:
+            message = message.replace(secret, "***")
+        raise ValueError(message) from None
+    if given.silent and given.interactive:
+        raise ValueError("-s cannot be used with -i")
+    if given.password is not None and given.user is None:
+        raise ValueError("-p needs -u")
+    if given.manual:
+        warn("note: -m is ignored on a #Switches line")
+
+    login = None
+    if given.user is not None and manual:
+        warn("note: -u and -p are ignored on a #Switches line when you log in yourself (-m)")
+    elif given.user is not None:
+        password = given.password
+        if password is None:
+            try:
+                password = getpass.getpass(f"Password for {given.user} (#Switches line): ")
+            except EOFError:
+                raise ValueError("no password given") from None
+        login = (given.user, password)
+    if given.output is not None:
+        try:
+            prepare_output(given.output)
+        except OSError as error:
+            raise ValueError(f"cannot write to {os.path.abspath(given.output)}: "
+                             f"{error.strerror or error}") from None
+    # As if pagecap had been started with just these switches. The output folder and the login
+    # are those of the start unless the line gives others.
+    options = Options(given.delay, given.exclude, given.nolimit, given.retry, given.width,
+                      given.output, login)
+    return Parsed(options, given.silent, given.interactive, given.urls, given.file)
+
+
+def plan_list(lines, base, problems=None, manual=False, seen=(), start=None):
+    """Split the lines of a list file into (text, Options) pairs.
+
+    Also say whether the last "#Switches" line asked for -s, and for -i. Each "#Switches" line
+    sets the options of the lines below it; "#Switches" alone goes back to base. URLs and -f on
+    a "#Switches" line are captured first. -s and -i only count on the last "#Switches" line of
+    the file given at the start, so that they cannot end the batch early.
+    """
+    last = max((n for n, line in enumerate(lines) if SWITCHES_LINE.match(line)), default=None)
+    pairs, options, silent, interactive = [], start or base, False, False
+    for number, line in enumerate(lines):
+        if not SWITCHES_LINE.match(line):
+            pairs.append((line, options))
+            continue
+        shown = line
+        for secret in secrets_in(line.split()[1:]):
+            shown = shown.replace(secret, "***")
+        try:
+            parsed = list_switches(line, manual)
+        except ValueError as error:
+            warn(f"ignoring {shown!r}: {error}")
+            if problems is not None:
+                problems.append(f"{shown}: {error}")
+            continue
+        options = parsed.options or base
+        pairs += [(text, options) for text in parsed.urls]
+        if parsed.file:
+            pairs += plan_file(parsed.file, base, problems, manual, seen, options)
+        for asked, name in ((parsed.silent, "-s"), (parsed.interactive, "-i")):
+            if not asked:
+                continue
+            if number != last or len(seen) > 1:
+                warn(f"note: {name} is only used on the last #Switches line of the main list; "
+                     "ignored here")
+            elif name == "-s":
+                silent = True
+            else:
+                interactive = True
+    return pairs, silent, interactive
+
+
+def plan_file(path, base, problems, manual, seen, start):
+    """The (text, Options) pairs of a list file named by -f on a "#Switches" line."""
+    key = os.path.normcase(os.path.realpath(path))
+    if key in seen:
+        warn(f"skipping {path}: the list includes itself")
+        return []
+    try:
+        lines = read_url_file(path)
+    except (OSError, ValueError) as error:
+        warn(f"cannot read {path}: {error}")
+        if problems is not None:
+            problems.append(f"cannot read {path}: {error}")
+        return []
+    return plan_list(lines, base, problems, manual, seen + (key,), start)[0]
+
+
+def filter_pairs(pairs, problems=None):
+    """filter_urls() for (text, Options) pairs. Return the URLs, their Options and good."""
+    urls, good = filter_urls([text for text, _ in pairs], problems)
+    options = {}
+    for text, each in pairs:
+        try:
+            options.setdefault(check_url(text), each)
+        except ValueError:
+            pass
+    return urls, options, good
 
 
 # --- browser ---------------------------------------------------------------
@@ -478,32 +630,54 @@ class Session:
     """
 
     def __init__(self, playwright, home, output, user=None, password=None, manual=False,
-                 nolimit=None, delay=0, exclude=False, retry=False):
+                 nolimit=None, delay=0, exclude=False, retry=False, width=WIDTH):
         self.playwright = playwright
-        self.delay = delay           # seconds to wait between captures
-        self.exclude = exclude       # skip pages whose files exist
+        # None for output and login means "as the run was started".
+        self.base = Options(delay, exclude, nolimit, retry, width, None, None)
+        self.base_output = output
+        self.base_login = (user, password) if user is not None else None
+        self.base_home = home
+        self.stop = False            # a list asked for -s
         self.captured_before = False
-        self.retry = retry           # offer to try again when images did not load
         self.can_ask = False         # set by run_session(): is there someone to ask?
         self.problems = []           # what went wrong, for the error log
-        self.nolimit = nolimit       # see chunk_size()
-        self.home = home        # the password is only offered to this site
-        self.output = output
-        self.user = user
-        self.password = password
         self.manual = manual
-        self.logged_in = False
-
-        credentials = None
-        if user is not None:
-            parts = urlsplit(home)
-            # origin stops the browser from offering the password to any other server.
-            credentials = {"username": user, "password": password,
-                           "origin": f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}"}
+        self.secrets = {password} if password else set()    # to keep out of messages
         self.browser = launch_browser(playwright, headless=not manual)
-        self.context = self.browser.new_context(viewport={"width": WIDTH, "height": HEIGHT},
-                                                http_credentials=credentials)
+        self.user, self.password, self.home = user, password, home
+        self.apply(self.base)
+        self.start_context()
+
+    def start_context(self):
+        """A fresh browser context, with the current login. Nothing carries over from the last."""
+        credentials = None
+        if self.user is not None:
+            parts = urlsplit(self.home)
+            # origin stops the browser from offering the password to any other server.
+            credentials = {"username": self.user, "password": self.password,
+                           "origin": f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}"}
+        self.logged_in = False
+        self.context = self.browser.new_context(
+            viewport={"width": self.width, "height": HEIGHT}, http_credentials=credentials)
         self.context.new_page()
+
+    def apply(self, options, url=None):
+        """Use these settings for the captures that follow. url is the first page that uses them."""
+        self.delay = options.delay       # seconds to wait between captures
+        self.exclude = options.exclude   # skip pages whose files exist
+        self.nolimit = options.nolimit   # see chunk_size()
+        self.retry = options.retry       # offer to try again when images did not load
+        self.width = options.width       # page width in pixels
+        self.output = options.output or self.base_output
+        login = options.login or self.base_login
+        if login != ((self.user, self.password) if self.user is not None else None):
+            # Another user (or none): the login is only offered to the site of its first page.
+            self.user, self.password = login or (None, None)
+            self.secrets.add(self.password)
+            self.home = self.base_home if login == self.base_login else (url or self.home)
+            if not self.manual:     # in a window the user logged in to, nothing is changed
+                self.context.close()
+                self.start_context()
 
     def current_page(self):
         """The newest open tab."""
@@ -512,9 +686,14 @@ class Session:
             raise FatalError("the browser window has been closed")
         return self.context.pages[-1]
 
+    def set_width(self, page):
+        if page.viewport_size and page.viewport_size["width"] != self.width:
+            page.set_viewport_size({"width": self.width, "height": HEIGHT})
+
     def open(self, url):
         """Go to url, logging in if the page asks and there are credentials."""
         page = self.current_page()
+        self.set_width(page)
         response = goto(page, url)
         if self.manual:
             if response and response.status >= 400:
@@ -622,9 +801,9 @@ class Session:
         message = explain(error)
         if url:
             message = f"{without_credentials(url)}: {message}"
-        if self.password:
-            # Playwright's messages can quote the values it typed.
-            message = message.replace(self.password, "***")
+        for secret in self.secrets:
+            if secret:      # Playwright's messages can quote the values it typed
+                message = message.replace(secret, "***")
         self.problems.append(message)
         warn(message)
 
@@ -638,16 +817,22 @@ class Session:
         def action():
             page = self.current_page()
             settle(page)
+            self.set_width(page)
             if not self.already_saved(page.url):
                 self.pause()
                 self.save(page, page.url)
         return self.run(action)
 
 
-def capture_all(session, urls):
+def capture_all(session, urls, options=None):
+    """Capture urls. options maps a URL to the settings of its place in a list file."""
     good = True
-    for url in urls:
-        good &= session.capture(url)
+    try:
+        for url in urls:
+            session.apply((options or {}).get(url, session.base), url)
+            good &= session.capture(url)
+    finally:
+        session.apply(session.base)
     return good
 
 
@@ -664,15 +849,19 @@ def capture_typed(session, text):
 def capture_file(session, path):
     """Capture the pages listed in a file named at a prompt."""
     try:
-        texts = read_url_file(path)
+        lines = read_url_file(path)
     except (OSError, ValueError) as error:
         warn(f"cannot read {path}: {error}")
         return False
-    urls, good = filter_urls(texts)
+    seen = (os.path.normcase(os.path.realpath(path)),)
+    pairs, silent, _ = plan_list(lines, session.base, session.problems, session.manual, seen)
+    urls, options, good = filter_pairs(pairs, session.problems)
     if not urls:
         warn(f"no usable URL in {path}")
         return False
-    return capture_all(session, urls) and good
+    good &= capture_all(session, urls, options)
+    session.stop = silent       # -s on the list's last #Switches line: do not ask what next
+    return good
 
 
 def menu(session):
@@ -683,7 +872,7 @@ def menu(session):
         choices += ", p = capture the page shown"
         keys = "q, l, u or p"
     good = True
-    while session.browser.is_connected():
+    while session.browser.is_connected() and not session.stop:
         answer = ask(f"{choices}: ")
         if answer is None or answer.lower() == "q":
             break
@@ -703,7 +892,7 @@ def menu(session):
     return good
 
 
-def run_session(session, urls, interactive, listed, silent=False, batch=False):
+def run_session(session, urls, interactive, listed, silent=False, batch=False, options=None):
     """Capture urls, then offer more. listed means a file or several URLs were given.
 
     batch means the URLs came from a file (-f): nobody is asked about retries for those.
@@ -712,16 +901,27 @@ def run_session(session, urls, interactive, listed, silent=False, batch=False):
     more = not silent and (interactive or session.manual or sys.stdin.isatty())
     session.can_ask = more and not batch
     if not session.manual:
-        good = capture_all(session, urls)
+        good = capture_all(session, urls, options)
     else:
         session.run(lambda: goto(session.current_page(), urls[0]), urls[0])
         print("Log in in the browser window.")
         # With one URL, capture whatever the user has on screen. With a list, capture the list.
         what = f"the list ({len(urls)} pages)" if listed else "the page shown"
-        answer = ask(f"Press Enter to capture {what}, or q to quit: ")
-        if answer is None or answer.lower() == "q":
-            return True
-        good = capture_all(session, urls) if listed else session.capture_shown()
+        while True:
+            answer = ask(f"Press Enter to capture {what}, l to load a list file, or q to quit: ")
+            if answer is None or answer.lower() == "q":
+                return True
+            if answer == "":
+                good = capture_all(session, urls, options) if listed else session.capture_shown()
+                break
+            if answer.lower() == "l":
+                path = ask("List file: ")
+                if path:    # Windows puts quotes around a file dragged into the window
+                    session.can_ask = more      # a list typed here is not a batch
+                    good = capture_file(session, path.strip("\"'"))
+                    break
+            else:
+                print("Press Enter, or type l or q.")
     if more:
         session.can_ask = True      # what is typed at the menu is not a batch
         good &= menu(session)
@@ -748,6 +948,14 @@ def seconds(text):
     return value
 
 
+def pixels(text):
+    """The value of -w: a width in pixels."""
+    if not text.isdigit() or not MIN_WIDTH <= int(text) <= MAX_WIDTH:
+        raise argparse.ArgumentTypeError(
+            f"needs a whole number of pixels, from {MIN_WIDTH} to {MAX_WIDTH}")
+    return int(text)
+
+
 def add_default_chunk(argv):
     """Give -n its 0 where the next word is not a number, so that a URL is not taken for one."""
     result = []
@@ -760,8 +968,15 @@ def add_default_chunk(argv):
     return result
 
 
-def build_parser():
-    parser = argparse.ArgumentParser(
+class QuietParser(argparse.ArgumentParser):
+    """Reports a mistake as a ValueError instead of exiting."""
+
+    def error(self, message):
+        raise ValueError(message)
+
+
+def build_parser(parser_class=argparse.ArgumentParser):
+    parser = parser_class(
         prog="pagecap", add_help=False,   # help is added below, to get -H as well
         description="Save whole web pages as PNG files, named after their URLs. "
                     "Existing files are never overwritten.")
@@ -779,6 +994,8 @@ def build_parser():
                              "each at most PX px high")
     parser.add_argument("-d", "-D", "--delay", type=seconds, default=0, metavar="X",
                         help="wait X seconds between captures (default: 0)")
+    parser.add_argument("-w", "-W", "--width", type=pixels, default=WIDTH, metavar="PX",
+                        help=f"width of the browser window in pixels (default: {WIDTH})")
     parser.add_argument("-x", "-X", "--exclude", action="store_true",
                         help="skip pages whose PNG file already exists in the output folder")
     parser.add_argument("-r", "-R", "--retry", action="store_true",
@@ -813,17 +1030,23 @@ def write_error_log(directory, problems):
 
 
 def collect_urls(parser, args, problems):
-    """Return the usable URLs and whether all of them were."""
+    """Return the usable URLs, the Options of those from a file, whether all of them were
+    usable, and whether the file's last #Switches line asked for -s and for -i."""
     texts = list(args.urls)
+    lines = []
     if args.file:
         try:
-            texts += read_url_file(args.file)
+            lines = read_url_file(args.file)
         except (OSError, ValueError) as error:
             parser.error(f"cannot read {args.file}: {error}")
-    if not texts:
+    if not texts and not [line for line in lines if not SWITCHES_LINE.match(line)]:
         parser.error("give at least one URL, or a file of URLs with -f")
 
-    return filter_urls(texts, problems)
+    base = Options(args.delay, args.exclude, args.nolimit, args.retry, args.width, None, None)
+    seen = (os.path.normcase(os.path.realpath(args.file)),) if args.file else ()
+    pairs, silent, interactive = plan_list(lines, base, problems, args.manual, seen)
+    urls, options, good = filter_pairs([(text, base) for text in texts] + pairs, problems)
+    return urls, options, good, silent, interactive
 
 
 def run(argv=None):
@@ -839,7 +1062,7 @@ def run(argv=None):
 
     # Find the problems before asking for a password or starting a browser.
     problems = []
-    urls, good = collect_urls(parser, args, problems)
+    urls, options, good, list_silent, list_interactive = collect_urls(parser, args, problems)
     if not urls:
         warn("no usable URL")
         return 1
@@ -867,11 +1090,11 @@ def run(argv=None):
     try:
         with sync_playwright() as playwright:
             session = Session(playwright, urls[0], args.output, args.user, password, args.manual,
-                              args.nolimit, args.delay, args.exclude, args.retry)
+                              args.nolimit, args.delay, args.exclude, args.retry, args.width)
             try:
                 listed = bool(args.file) or len(urls) > 1
-                good &= run_session(session, urls, args.interactive, listed, args.silent,
-                                    bool(args.file))
+                good &= run_session(session, urls, args.interactive or list_interactive, listed,
+                                    args.silent or list_silent, bool(args.file), options)
                 code = 0 if good else 1
             finally:
                 if session.browser.is_connected():

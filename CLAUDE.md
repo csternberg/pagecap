@@ -69,3 +69,7 @@ To test `-r`, use `/slowimg` with `-r -i` and pipe in `y` (or `n`) and then `q`.
 - Expanding panels that scroll inside a page.
 - Dismissing cookie banners.
 - Two-step login forms with `-u`.
+- Optional outputs, each an extra file next to the PNG, with any new library offered for installation on demand like Pillow (no new required dependency):
+  - `--pdf`: `page.pdf()` from Playwright (Chromium, headless). Real text and clickable links; use `emulate_media(media="screen")` and `print_background`. Links cannot be switched off in Chromium, so for "no links" remove the `href` attributes by script before printing or strip the link annotations afterwards (`pypdf`/`pikepdf`). Chromium limits the page size to about 200 in, so pages taller than that need several PDF pages.
+  - `--text`: the page's text from the DOM (`inner_text()`), saved as a `.txt` file. No OCR needed.
+  - `--ocr`: for pages with text inside images that `--text` misses. It implies `--text`: first the DOM text, then OCR of the images only, not of the whole screenshot (that would repeat the DOM text, and very tall pictures are too big for OCR engines). Take the `<img>` elements (and perhaps CSS backgrounds), skip tiny or decorative ones, OCR each and put the result at its place in the text, marked as image text. Candidates: RapidOCR (pip only), pytesseract (needs the Tesseract program).

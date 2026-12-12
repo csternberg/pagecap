@@ -18,7 +18,7 @@ from datetime import datetime
 import zlib
 from urllib.parse import urlsplit
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 
 WIDTH, HEIGHT = 1200, 900   # default page width, and the window height
 MIN_WIDTH, MAX_WIDTH = 100, 10000
@@ -906,13 +906,26 @@ class Session:
                 failed.append(f"the text file: {explain(error)}")
         if self.pdf:
             try:
-                if self.manual:
-                    raise CaptureError("a PDF cannot be made in the browser window of -m")
-                self.write_extra(stem + ".pdf", page_pdf(page, self.links))
+                data = self.manual_pdf(page) if self.manual else page_pdf(page, self.links)
+                self.write_extra(stem + ".pdf", data)
             except (PlaywrightError, OSError, CaptureError) as error:
                 failed.append(f"the PDF: {explain(error)}")
         if failed:
             raise CaptureError("the PNG was saved, but " + "; ".join(failed))
+
+    def manual_pdf(self, page):
+        """A PDF for the -m browser window, which Chromium cannot print from: load the same page
+        again in a hidden browser that has the window's cookies (kept in memory only)."""
+        hidden = launch_browser(self.playwright, headless=True)
+        try:
+            context = hidden.new_context(viewport={"width": self.width, "height": HEIGHT},
+                                         storage_state=self.context.storage_state())
+            copy = context.new_page()
+            goto(copy, page.url)
+            load_page_fully(copy, MAX_HEIGHT if self.nolimit is None else RUNAWAY_HEIGHT)
+            return page_pdf(copy, self.links)
+        finally:
+            hidden.close()
 
     def write_extra(self, name, data):
         target = write_png(self.output, name, data)

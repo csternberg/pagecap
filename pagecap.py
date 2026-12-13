@@ -18,7 +18,7 @@ from datetime import datetime
 import zlib
 from urllib.parse import urlsplit
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 WIDTH, HEIGHT = 1200, 900   # default page width, and the window height
 MIN_WIDTH, MAX_WIDTH = 100, 10000
@@ -26,6 +26,7 @@ MAX_HEIGHT = 30000          # default cut-off
 SAFE_HEIGHT = 150000        # Chromium renders one screenshot correctly at least this far
 RUNAWAY_HEIGHT = 1000000    # even without a limit, stop pages that never end
 MIN_CHUNK = 100
+PDF_SIMILARITY = 0.5        # below this share of the same words, a PDF is not the page that was seen
 MIN_OCR_SIZE = 40           # px; smaller images are icons, not text
 MAX_OCR_IMAGES = 100        # per page
 MAX_PDF_PAGE = 18000        # px; Chromium cannot make a PDF page taller than about 200 in
@@ -47,6 +48,11 @@ INSTALL_BROWSER = [sys.executable, "-m", "playwright", "install", "chromium"]
 # The settings that a "#Switches" line in a list file can change.
 Options = namedtuple("Options", "delay exclude nolimit retry width output login pdf text ocr links image")
 SWITCHES_LINE = re.compile(r"#switches(\s|$)", re.IGNORECASE)
+
+# Sites for which a PDF with -m turned out to be another page than the one in the window
+# (a bot check, say), one host per line. The environment variable is for testing.
+NOPDF_FILE = os.environ.get("PAGECAP_NOPDF_FILE") or os.path.join(
+    os.path.expanduser("~"), ".pagecap-nopdf.txt")
 
 # Names Windows reserves for devices, whatever the extension.
 RESERVED_NAMES = re.compile(r"(?i)^(con|prn|aux|nul|com\d|lpt\d)(\.|$)")
@@ -650,6 +656,33 @@ def page_text(page, ocr=False):
     return text
 
 
+def word_overlap(a, b):
+    """The share of the words of two texts that both have, 0 to 1."""
+    first, second = set(re.findall(r"\w+", a.lower())), set(re.findall(r"\w+", b.lower()))
+    if not first and not second:
+        return 1.0
+    return len(first & second) / len(first | second)
+
+
+def read_nopdf():
+    """The hosts in the NOPDF_FILE."""
+    try:
+        with open(NOPDF_FILE, encoding="utf-8") as handle:
+            lines = [line.split("#")[0].strip().lower() for line in handle]
+    except (OSError, UnicodeError):
+        return set()
+    return {line for line in lines if line}
+
+
+def remember_nopdf(host, overlap):
+    try:
+        with open(NOPDF_FILE, "a", encoding="utf-8") as handle:
+            handle.write(f"{host}  # {datetime.now():%Y-%m-%d}: the PDF shared "
+                         f"{overlap:.0%} of its words with the page in the window\n")
+    except OSError as error:
+        warn(f"cannot write {NOPDF_FILE}: {error.strerror or error}")
+
+
 def page_pdf(page, links=True):
     """A PDF of the page as the browser shows it on a screen. Pages taller than Chromium allows
     in one PDF page are cut into several."""
@@ -749,6 +782,9 @@ class Session:
         self.can_ask = False         # set by run_session(): is there someone to ask?
         self.problems = []           # what went wrong, for the error log
         self.manual = manual
+        self.nopdf = read_nopdf() if manual else set()   # sites where PDFs do not work (-m)
+        self.pdf_ok = set()          # sites where the first PDF matched the window
+        self.pdf_told = set()        # sites that the user has been told are skipped
         self.secrets = {password} if password else set()    # to keep out of messages
         self.browser = launch_browser(playwright, headless=not manual)
         self.user, self.password, self.home = user, password, home
@@ -916,15 +952,31 @@ class Session:
         if self.pdf:
             try:
                 data = self.manual_pdf(page) if self.manual else page_pdf(page, self.links)
-                self.write_extra(stem + ".pdf", data)
+                if data:
+                    self.write_extra(stem + ".pdf", data)
+                elif not (self.png or self.text):
+                    raise CaptureError("no PDF for this site, and nothing else was asked for "
+                                       "(use -g to save the PNG)")
             except (PlaywrightError, OSError, CaptureError) as error:
                 failed.append(f"the PDF: {explain(error)}")
         if failed:
-            raise CaptureError("the PNG was saved, but " + "; ".join(failed))
+            raise CaptureError(("the PNG was saved, but " if self.png else "") + "; ".join(failed))
 
     def manual_pdf(self, page):
         """A PDF for the -m browser window, which Chromium cannot print from: load the same page
-        again in a hidden browser that has the window's cookies (kept in memory only)."""
+        again in a hidden browser that has the window's cookies (kept in memory only).
+
+        Some sites (a bot check, say) show that browser something else. The first PDF of each
+        site is therefore checked against the text in the window. If it differs, no PDFs are made
+        for the site, now or in later runs (it is written to NOPDF_FILE), and None is returned.
+        """
+        host = host_of(page.url).lower()
+        if host in self.nopdf:
+            if host not in self.pdf_told:
+                self.pdf_told.add(host)
+                warn(f"note: no PDFs for {host}; a PDF of it once differed from the page in the "
+                     f"window. To try again, remove it from {NOPDF_FILE}")
+            return None
         hidden = launch_browser(self.playwright, headless=True)
         try:
             context = hidden.new_context(viewport={"width": self.width, "height": HEIGHT},
@@ -932,6 +984,17 @@ class Session:
             copy = context.new_page()
             goto(copy, page.url)
             load_page_fully(copy, MAX_HEIGHT if self.nolimit is None else RUNAWAY_HEIGHT)
+            if host not in self.pdf_ok:
+                text = "() => document.body ? document.body.innerText : ''"
+                overlap = word_overlap(page.evaluate(text), copy.evaluate(text))
+                if overlap < PDF_SIMILARITY:
+                    self.nopdf.add(host)
+                    remember_nopdf(host, overlap)
+                    warn(f"warning: the PDF of {host} is not the page in the window (the site "
+                         f"may block hidden browsers); it was not saved, and no more PDFs are "
+                         f"made for this site. It is noted in {NOPDF_FILE}")
+                    return None
+                self.pdf_ok.add(host)
             return page_pdf(copy, self.links)
         finally:
             hidden.close()

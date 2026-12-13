@@ -10,6 +10,7 @@ Test credentials only: tester / test-pass-123.
 /autologin    logs the browser in without a form (for testing -m)
 /slowimg      a green image that takes 40 s the first time it is asked for, 1 s after that
 /rich         text, a link, and a picture with text in it (needs Pillow): for --text, --ocr, --pdf
+/botcheck     a bot check for headless browsers (user agent with HeadlessChrome), else /tall1000
 /forbidden    answers 403
 /download     a file download instead of a page
 """
@@ -60,6 +61,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/green.png":
             time.sleep(1)
             self.reply(200, solid_png((0, 255, 0)), "image/png")
+        elif path == "/botcheck":
+            if "HeadlessChrome" in self.headers.get("User-Agent", ""):
+                self.reply(200, "<h1>Performing security verification</h1><p>This website uses a "
+                                "security service to protect against malicious bots.</p>")
+            else:
+                self.reply(200, page(1000))
         elif path == "/rich":
             self.reply(200, "<!doctype html><body style='margin:20px;font-family:sans-serif'>"
                             "<h1>Rich page</h1><p>Plain paragraph text.</p>"

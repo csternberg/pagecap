@@ -25,7 +25,7 @@ This writes `en.wikipedia.org-wiki-Screenshot.png` to the current directory. Exi
 |---|---|
 | `-m`, `--manual` | Open a browser window and log in yourself |
 | `-b`, `--browse` | Like `-m`, and stop at the first page of each new site, so that you can get past a disclaimer or a login in the window |
-| `-f`, `--file` | Text file with one URL per line |
+| `-f`, `--file` | Text file with URLs in it (see [list files](#list-files)) |
 | `-o`, `--output` | Folder for the PNG files, created if needed (default: current folder) |
 | `-n`, `--nolimit` `[PX]` | Capture pages taller than 30,000 px, as one PNG or in chunks |
 | `-w`, `--width` `PX` | Width of the browser window in pixels, 100 to 10000 (default: 1200) |
@@ -44,7 +44,7 @@ This writes `en.wikipedia.org-wiki-Screenshot.png` to the current directory. Exi
 | `-v`, `--version` | Show the version |
 | `-h`, `--help` | Show the help |
 
-Every single-letter switch works in upper case too (`-M` is the same as `-m`). Long switches are written in lower case. `https://` is assumed if the URL has no scheme. A trailing `/` is ignored (`site/page/` is the same as `site/page`). Put quotes around URLs that contain `&`.
+Every single-letter switch works in upper case too (`-M` is the same as `-m`). Long switches are written in lower case. `https://` is assumed if a URL given on the command line or at a prompt has no scheme. A trailing `/` is ignored (`site/page/` is the same as `site/page`). Put quotes around URLs that contain `&`.
 
 ### Several pages with one login
 
@@ -136,6 +136,10 @@ python pagecap.py -t -e https://site/page
 python pagecap.py -x -d 2 -s -o shots -f urls.txt
 ```
 
+### List files
+
+A list file (`-f`, or **l** at a prompt) is plain text. pagecap reads only the addresses in it: every word that starts with `http://`, `https://` or `file://`, one or several per line, so the file may also hold notes or whole sentences. Lines without an address are skipped silently, and so are lines that start with `#` (comments). A full stop, comma or closing bracket right after an address is not part of it. Lines with a bare address such as `example.com/page` are skipped too, since the scheme is what marks an address; write `https://example.com/page`. An address must not contain spaces (write `%20`). A word that starts like an address but is not usable (`http:/x`, `http://`) is reported and skipped, and goes in the error log. An address listed twice is captured once, with a note. This suits the files made by `linkcap -a -d`. If a file has no address at all, pagecap stops with an error.
+
 ### Switches inside a list file
 
 A line starting with `#Switches` gives switches for the lines below it, as if pagecap had been started with just those switches:
@@ -202,6 +206,7 @@ python linkcap.py -o -f mylinks.txt
 | `-f FILE`, `--file` | File to append to (default `linkcap.txt`). |
 | `-o`, `--overwrite` | Remove the file first if it exists. Without it, new links are added to the end. |
 | `-d`, `--detect` | Also find links inside copied text (a paragraph, an email, a page of notes). Every link in it is saved; a full stop, comma or closing bracket right after a link is not part of it. |
+| `-a`, `--all` | Save all copied text, not only links. With `-d` as well, the links found in the text are repeated on lines of their own after it (not when the text is only links). |
 | `-h`, `--help` | Show the help. |
 | `-v`, `--version` | Show the version. |
 

@@ -18,7 +18,7 @@ from datetime import datetime
 import zlib
 from urllib.parse import urlsplit
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 
 WIDTH, HEIGHT = 1200, 900   # default page width, and the window height
 MIN_WIDTH, MAX_WIDTH = 100, 10000
@@ -289,10 +289,34 @@ def write_png(directory, name, image):
             os.remove(partial)
 
 
-def read_url_file(path):
-    """One URL per line. Empty lines and comments (lines starting with #) are skipped.
+URL_IN_TEXT = re.compile(r"(?i)\b(?:https?:\S*|file://\S*)")
 
-    "#Switches" lines are kept; see plan_list().
+
+def trim_link(link):
+    """Drop punctuation that ends a sentence, or a bracket that closes around the link."""
+    pairs = {")": "(", "]": "[", "}": "{", ">": "<"}
+    while link:
+        last = link[-1]
+        if last in ".,;:!?'\"*":
+            link = link[:-1]
+        elif last in pairs and link.count(last) > link.count(pairs[last]):
+            link = link[:-1]    # "(see https://x.com/a)", but ".../Foo_(bar)" stays
+        else:
+            break
+    return link
+
+
+def urls_in_line(line):
+    """The addresses in a line of a list file: every word that starts with http:, https: or
+    file://. Anything else in the line is ignored, so a list may hold other text. A word that
+    starts like an address but is not a good one is returned too, to be reported."""
+    return [trim_link(found) for found in URL_IN_TEXT.findall(line)]
+
+
+def read_url_file(path):
+    """The lines of a list file. Empty lines and comments (lines starting with #) are skipped.
+
+    "#Switches" lines are kept; see plan_list(). The URLs in a line are found by urls_in_line().
     """
     with open(path, "rb") as handle:
         data = handle.read()
@@ -414,7 +438,7 @@ def plan_list(lines, base, problems=None, manual=False, seen=(), start=None):
     pairs, options, silent, interactive = [], start or base, False, False
     for number, line in enumerate(lines):
         if not SWITCHES_LINE.match(line):
-            pairs.append((line, options))
+            pairs += [(text, options) for text in urls_in_line(line)]
             continue
         shown = line
         for secret in secrets_in(line.split()[1:]):
@@ -1258,7 +1282,7 @@ def build_parser(parser_class=argparse.ArgumentParser):
     parser.add_argument("-h", "-H", "--help", action="help", help="show this help and exit")
     parser.add_argument("urls", nargs="*", metavar="url",
                         help="pages to capture; https:// is assumed if no scheme is given")
-    parser.add_argument("-f", "-F", "--file", help="text file with one URL per line")
+    parser.add_argument("-f", "-F", "--file", help="text file with URLs in it; other text is ignored")
     parser.add_argument("-o", "-O", "--output", default=".", metavar="FOLDER",
                         help="where to put the PNG files (default: the current folder)")
     parser.add_argument("-i", "-I", "--interactive", action="store_true",
@@ -1329,8 +1353,9 @@ def collect_urls(parser, args, problems):
             lines = read_url_file(args.file)
         except (OSError, ValueError) as error:
             parser.error(f"cannot read {args.file}: {error}")
-    if not texts and not [line for line in lines if not SWITCHES_LINE.match(line)]:
-        parser.error("give at least one URL, or a file of URLs with -f")
+    if not texts and not [line for line in lines
+                          if not SWITCHES_LINE.match(line) and urls_in_line(line)]:
+        parser.error("give at least one URL, or a file with URLs in it with -f")
 
     base = options_from(args)
     seen = (os.path.normcase(os.path.realpath(args.file)),) if args.file else ()

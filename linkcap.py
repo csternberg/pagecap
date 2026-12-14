@@ -12,7 +12,7 @@ import re
 import sys
 import time
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 DEFAULT_FILE = "linkcap.txt"
 POLL_SECONDS = 0.4
@@ -141,6 +141,34 @@ def find_links(text, detect=False):
     return lines
 
 
+def clipboard_entries(text, detect=False, everything=False):
+    """What to save for one copy: links, or with everything, the text itself.
+
+    Text that is only links is saved as links in either case. Other text is
+    saved whole with everything (-a); with detect as well, the links found in
+    it follow, one per line.
+    """
+    links = find_links(text)
+    if links or not everything:
+        return find_links(text, detect)
+    body = "\n".join(line.rstrip() for line in text.strip().splitlines())
+    if not body:
+        return []
+    if detect:
+        found = find_links(text, True)
+        if found:
+            body += "\n" + "\n".join(found)
+    return [body]
+
+
+def label(entry):
+    """A short form of an entry for messages."""
+    first, *rest = entry.split("\n")
+    if len(first) > 70:
+        first = first[:67] + "..."
+    return first + (f" (+{len(rest)} more lines)" if rest else "")
+
+
 class LinkFile:
     """Appends links to the file; a link that cannot be written is kept and
     tried again at the next change, so a locked file loses nothing."""
@@ -208,7 +236,7 @@ class LinkFile:
             print(f"writing to {self.path} works again", flush=True)
         self.failing = False
         for link in self.pending:
-            print(f"saved: {link}", flush=True)
+            print(f"saved: {label(link)}", flush=True)
         self.count += len(self.pending)
         self.pending = []
 
@@ -233,6 +261,10 @@ def build_parser():
     parser.add_argument("-d", "-D", "--detect", action="store_true",
                         help="also find links inside copied text, "
                              "not only when the text is a link")
+    parser.add_argument("-a", "-A", "--all", action="store_true",
+                        help="save all copied text, not only links. With -d, the links "
+                             "found in the text are repeated on lines of their own "
+                             "(not when the text is only links)")
     parser.add_argument("-v", "-V", "--version", action="version",
                         version=f"linkcap {__version__}")
     return parser
@@ -271,9 +303,9 @@ def run(args):
                 continue
             last_sequence, last_text = sequence, text
             fresh = []
-            for link in find_links(text, args.detect):
+            for link in clipboard_entries(text, args.detect, args.all):
                 if link in seen:
-                    print(f"already saved: {link}", flush=True)
+                    print(f"already saved: {label(link)}", flush=True)
                 else:
                     seen.add(link)
                     fresh.append(link)
@@ -288,7 +320,7 @@ def run(args):
     if target.pending:
         warn(f"warning: {len(target.pending)} link(s) could not be saved:")
         for link in target.pending:
-            warn(f"  {link}")
+            warn(f"  {label(link)}")
     print(f"\n{target.count} link(s) saved in {args.file}")
     return 1 if target.pending else 0
 

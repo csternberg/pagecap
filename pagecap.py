@@ -18,7 +18,7 @@ from datetime import datetime
 import zlib
 from urllib.parse import urlsplit
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 WIDTH, HEIGHT = 1200, 900   # default page width, and the window height
 MIN_WIDTH, MAX_WIDTH = 100, 10000
@@ -912,22 +912,37 @@ class Session:
         room = MAX_PATH - len(os.path.abspath(self.output))
         return png_name(url, max(32, min(MAX_NAME, room)))
 
-    def already_saved(self, url):
-        """With -x: True (after saying so) if url has been saved to the output folder."""
+    def missing_kinds(self, url):
+        """What has to be saved for url, as (png, pdf, text). None means nothing: skip it.
+
+        With -x, a file that exists is not made again, but one that is missing still is.
+        """
+        wanted = (self.png, self.pdf, self.text)
         if not self.exclude or "://" not in url:
-            return False
+            return wanted
         stem = self.file_name(url)[:-4]
         part = re.compile(re.escape(stem) + r"(-\d+)?-part\d+\.png", re.IGNORECASE)
-        wanted = {stem.lower() + extension for extension, used in
-                  ((".png", self.png), (".pdf", self.pdf), (".txt", self.text)) if used}
         try:
-            found = [each for each in os.listdir(self.output)
-                     if each.lower() in wanted or (self.png and part.fullmatch(each))]
+            names = os.listdir(self.output)
         except OSError:
-            return False
-        if found:
-            warn(f"skipping {without_credentials(url)}: {found[0]} already exists")
-        return bool(found)
+            return wanted
+        lower = {each.lower(): each for each in names}
+        png = [each for each in names if part.fullmatch(each)]
+        if stem.lower() + ".png" in lower:
+            png.append(lower[stem.lower() + ".png"])
+        have = (png, [lower[stem.lower() + ".pdf"]] if stem.lower() + ".pdf" in lower else [],
+                [lower[stem.lower() + ".txt"]] if stem.lower() + ".txt" in lower else [])
+        existing = [found[0] for found, used in zip(have, wanted) if used and found]
+        if not existing:
+            return wanted
+        need = tuple(used and not found for found, used in zip(have, wanted))
+        shown = without_credentials(url)
+        if not any(need):
+            warn(f"skipping {shown}: {existing[0]} already exists")
+            return None
+        what = [word for word, missing in zip(("PNG", "PDF", "text file"), need) if missing]
+        warn(f"note: {shown}: {existing[0]} already exists; saving only the {' and the '.join(what)}")
+        return need
 
     def wants_retry(self):
         """With -r: ask whether to load the page again. Without anyone to ask, the answer is no."""
@@ -946,18 +961,22 @@ class Session:
             time.sleep(self.delay)
         self.captured_before = True
 
-    def save(self, page, url):
-        """Write the page to PNG files named after url, and report their names."""
+    def save(self, page, url, kinds=None):
+        """Write the page to PNG files named after url, and report their names.
+
+        kinds is (png, pdf, text): what to write. By default, what was asked for.
+        """
         if "://" not in url:
             raise CaptureError("there is no web page to capture")
+        png, pdf, text = kinds or (self.png, self.pdf, self.text)
         name = self.file_name(url)
-        count, images, incomplete = screenshots(page, self.nolimit, self.png)
+        count, images, incomplete = screenshots(page, self.nolimit, png)
         while incomplete and self.wants_retry():
             page.reload(wait_until="load", timeout=LOAD_TIMEOUT)
             settle(page)
-            count, images, incomplete = screenshots(page, self.nolimit, self.png)
-        if not self.png:
-            self.save_extras(page, name[:-4])
+            count, images, incomplete = screenshots(page, self.nolimit, png)
+        if not png:
+            self.save_extras(page, name[:-4], kinds)
             return
         names = part_names(self.output, name, count)
         if count > 1 and not names[0].startswith(name[:-4] + "-part"):
@@ -971,29 +990,30 @@ class Session:
             targets.append(target)
         # One text file and one PDF for the page, even if the PNG came in parts.
         stem = os.path.basename(targets[0])[:-4] if count == 1 else name[:-4]
-        self.save_extras(page, stem)
+        self.save_extras(page, stem, kinds)
 
-    def save_extras(self, page, stem):
+    def save_extras(self, page, stem, kinds=None):
         """Write the text file and the PDF that were asked for next to the PNG files."""
         failed = []
-        if self.text:
+        png, pdf, text = kinds or (self.png, self.pdf, self.text)
+        if text:
             try:
                 self.write_extra(stem + ".txt",
                                  (page_text(page, self.ocr).rstrip() + "\n").encode("utf-8"))
             except (PlaywrightError, OSError) as error:
                 failed.append(f"the text file: {explain(error)}")
-        if self.pdf:
+        if pdf:
             try:
                 data = self.manual_pdf(page) if self.manual else page_pdf(page, self.links)
                 if data:
                     self.write_extra(stem + ".pdf", data)
-                elif not (self.png or self.text):
+                elif not (png or text):
                     raise CaptureError("no PDF for this site, and nothing else was asked for "
                                        "(use -g to save the PNG)")
             except (PlaywrightError, OSError, CaptureError) as error:
                 failed.append(f"the PDF: {explain(error)}")
         if failed:
-            raise CaptureError(("the PNG was saved, but " if self.png else "") + "; ".join(failed))
+            raise CaptureError(("the PNG was saved, but " if png else "") + "; ".join(failed))
 
     def manual_pdf(self, page):
         """A PDF for the -m browser window, which Chromium cannot print from: load the same page
@@ -1066,7 +1086,7 @@ class Session:
         host = host_of(url).lower()
         return any(related_hosts(host, other) for other in hosts)
 
-    def browse_site(self, url):
+    def browse_site(self, url, kinds=None):
         """The first page of a site (-b): the user gets past a disclaimer or a login by hand.
 
         What the window shows afterwards is captured, then the requested page if it is another.
@@ -1092,21 +1112,24 @@ class Session:
         settle(page)
         self.set_width(page)
         shown = page.url
-        if not self.already_saved(shown):
-            self.save(page, shown)
-        if not same_page(shown, url) and not self.already_saved(url):
+        same = same_page(shown, url)
+        shown_kinds = kinds if same else self.missing_kinds(shown)
+        if shown_kinds:
+            self.save(page, shown, shown_kinds)
+        if not same and kinds:
             self.pause()
-            self.save(self.open(url), url)
+            self.save(self.open(url), url, kinds)
 
     def capture(self, url):
-        if self.already_saved(url):
+        kinds = self.missing_kinds(url)
+        if kinds is None:
             return True
         if self.browse and self.in_hosts(url, self.skipped):
             return True
         self.pause()
         if self.browse and not self.in_hosts(url, self.sites):
-            return self.run(lambda: self.browse_site(url), url)
-        return self.run(lambda: self.save(self.open(url), url), url)
+            return self.run(lambda: self.browse_site(url, kinds), url)
+        return self.run(lambda: self.save(self.open(url), url, kinds), url)
 
     def capture_shown(self):
         def action():
@@ -1114,9 +1137,10 @@ class Session:
             settle(page)
             self.set_width(page)
             self.sites.append(host_of(page.url).lower())
-            if not self.already_saved(page.url):
+            kinds = self.missing_kinds(page.url)
+            if kinds:
                 self.pause()
-                self.save(page, page.url)
+                self.save(page, page.url, kinds)
         return self.run(action)
 
 

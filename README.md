@@ -35,7 +35,7 @@ This writes `en.wikipedia.org-wiki-Screenshot.png` to the current directory. Exi
 | `-e`, `--pdf` | Also save a PDF of the page, with its text and links |
 | `-l`, `--nolinks` | Leave the links out of the PDF |
 | `-d`, `--delay` `X` | Wait X seconds between captures (default: 0) |
-| `-x`, `--exclude` | Skip pages whose PNG file already exists in the output folder |
+| `-x`, `--exclude` | Skip files that already exist in the output folder (a page is skipped when all the files asked for exist; missing ones are still made) |
 | `-r`, `--retry` | If some images did not load, ask whether to load the page again |
 | `-s`, `--silent` | Exit after the capture or the list, without asking what next |
 | `-i`, `--interactive` | Ask what to do next even if input is not a terminal |
@@ -114,7 +114,7 @@ Even with `-n`, pagecap stops at 1,000,000 px, because some pages keep growing f
 
 ### Text, OCR and PDF
 
-These add files named like the PNG (`name.txt`, `name.pdf`). When any of them is given, the PNG is **not** saved unless you also give `-g` (`--image`); without them the PNG is always saved. (`-i` was already taken by `--interactive`.) Existing files are never overwritten, as for PNG files. A page saved in chunks still gets one text file and one PDF. With `-x`, a page is skipped if any file it would write already exists.
+These add files named like the PNG (`name.txt`, `name.pdf`). When any of them is given, the PNG is **not** saved unless you also give `-g` (`--image`); without them the PNG is always saved. (`-i` was already taken by `--interactive`.) Existing files are never overwritten, as for PNG files. A page saved in chunks still gets one text file and one PDF. With `-x`, files that already exist are not made again, but missing ones are: if the PNG exists and you ask for `-g -t -e`, only the text file and the PDF are saved.
 
 - **`-t`** saves the text of the page exactly as the browser has it, without OCR.
 - **`-c`** is for pages with text inside pictures that `-t` does not give. It saves the text, and then reads each picture on the page that is big enough to hold text (at least 40 px, at most 100 per page) and puts what it finds at the picture's place, as `[image text: name]`. It uses [RapidOCR](https://pypi.org/project/rapidocr-onnxruntime/), which pagecap offers to install the first time. It reads the pictures one by one, not the whole screenshot, so a very tall page is no problem. The text is read as Chinese and English; other languages come out less well.
@@ -130,7 +130,7 @@ python pagecap.py -t -e https://site/page
 
 `-d X` waits X seconds (decimals are fine) before each capture except the first, which is kind to servers that limit how fast you may fetch pages.
 
-`-x` skips a page if its file is already in the output folder, before the page is even loaded, so a long list can be run again to fetch only what is missing. A page saved in chunks counts as saved if any `name-partNN.png` exists. Skipped pages are reported and are not counted as failures. Without `-x`, an existing file is never overwritten but a new `-2` file is written.
+`-x` checks the output folder before the page is even loaded, so a long list can be run again to fetch only what is missing. If every file asked for (PNG, `-t` text, `-e` PDF) exists, the page is skipped. If only some exist, the page is loaded and just the missing kinds are saved, with a note saying which. A page saved in chunks counts as having its PNG if any `name-partNN.png` exists. Skipped pages are reported and are not counted as failures. Without `-x`, an existing file is never overwritten but a new `-2` file is written.
 
 ```powershell
 python pagecap.py -x -d 2 -s -o shots -f urls.txt

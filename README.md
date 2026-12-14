@@ -183,6 +183,30 @@ Not handled by `-u`: two-step forms (username first, password on the next page),
 
 A password given with `-p` can be seen in your shell history and the process list. Using `-u` alone and typing it at the prompt avoids that.
 
+## linkcap: collect links from the clipboard
+
+`linkcap.py` is a small companion that needs nothing but Python. While it runs, every link you copy is appended to `linkcap.txt` (one per line), which you can then give to pagecap with `-f`.
+
+```
+python linkcap.py
+python linkcap.py -o -f mylinks.txt
+```
+
+| Switch | Meaning |
+| --- | --- |
+| `-f FILE`, `--file` | File to append to (default `linkcap.txt`). |
+| `-o`, `--overwrite` | Remove the file first if it exists. Without it, new links are added to the end. |
+| `-d`, `--detect` | Also find links inside copied text (a paragraph, an email, a page of notes). Every link in it is saved; a full stop, comma or closing bracket right after a link is not part of it. |
+| `-h`, `--help` | Show the help. |
+| `-v`, `--version` | Show the version. |
+
+Switches work in upper and lower case (`-O`, `--Overwrite`) and can be combined or attached like in Unix tools: `-od`, `-fnotes.txt`, `--file=notes.txt`.
+
+- Without `-d`, only text that is a link (or several links, one per line) is saved; other copied text is ignored. Links copied before it started are ignored.
+- A link already saved in the same run is not saved twice.
+- It checks that the file can be written before it starts. If the file becomes locked or read-only while it runs, it warns once, keeps the links and saves them when writing works again.
+- Stop with Ctrl+C.
+
 ## When something is wrong
 
 - A URL that cannot be used is reported and skipped; the other pages are still captured.

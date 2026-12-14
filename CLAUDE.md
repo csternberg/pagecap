@@ -47,6 +47,10 @@ To test `-r`, use `/slowimg` with `-r -i` and pipe in `y` (or `n`) and then `q`.
 - `screenshots()` scrolls first so lazy content loads, then returns one PNG or several chunks. Without `-n` it cuts off at `MAX_HEIGHT`.
 - Chromium renders a single screenshot wrongly, without an error, somewhere above 150,000 px (`SAFE_HEIGHT`) and below 342,000 px. Above `SAFE_HEIGHT`, `stitch()` joins slices into one PNG. Pillow is only needed there, and is offered for installation on demand.
 
+## linkcap
+
+`linkcap.py` is a separate stdlib-only script (own `__version__`). It polls the clipboard (Windows API through ctypes, tkinter elsewhere) and appends links through `LinkFile`, which keeps links it could not write and retries. `-o` removes the file before capture. Test it by setting the clipboard from PowerShell (`Set-Clipboard`) while it runs in the background, and put the user's clipboard back afterwards.
+
 ## Conventions
 
 - **Switches:** every switch has a `--long` form and a single letter that works in both cases (`-s` and `-S`). Keep `build_parser()` and the table in `README.md` in step.

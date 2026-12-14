@@ -24,6 +24,7 @@ This writes `en.wikipedia.org-wiki-Screenshot.png` to the current directory. Exi
 | Switch | Meaning |
 |---|---|
 | `-m`, `--manual` | Open a browser window and log in yourself |
+| `-b`, `--browse` | Like `-m`, and stop at the first page of each new site, so that you can get past a disclaimer or a login in the window |
 | `-f`, `--file` | Text file with one URL per line |
 | `-o`, `--output` | Folder for the PNG files, created if needed (default: current folder) |
 | `-n`, `--nolimit` `[PX]` | Capture pages taller than 30,000 px, as one PNG or in chunks |
@@ -72,6 +73,10 @@ python pagecap.py -m https://site/page
 A browser window opens. Log in there, then press Enter in PowerShell. With one URL, that captures the page shown in the newest tab, named after its address. With several URLs or `-f`, it captures the whole list. Instead of Enter you can type **l** and the name of a [list file](#switches-inside-a-list-file) to capture that list with the login you just made, or **q** to quit.
 
 Use `-m` for two-step logins, single sign-on and one-time codes.
+
+### Disclaimers and other first pages (`-b`)
+
+Some sites show a page you must accept before you are let in. Start with `-b` (it includes `-m`) and give a list. At the first URL of each new site, pagecap opens it in the window and waits. Do what the site asks, then press **Enter** to capture, **s** to skip that site, or **q** to quit. pagecap captures the page the window shows and then the requested URL, if that is another page. The rest of that site's URLs are captured without asking, as the cookie from your click carries over. A site counts as the same if its host name is the same or a sub domain of it (`x.com`, `www.x.com`). The site of the first URL is the one you log in to before the first Enter. Pages skipped by `-x` are not asked about. If the site asks again on every page, `-b` cannot help.
 
 ### What to do next
 
@@ -148,7 +153,7 @@ https://site/e
 
 - `a` and `d` use the switches pagecap was started with. `b` and `c` are captured with `-x -d 5` (the start switches are not added to these, so the delay is 0 if `-d` is not repeated; only the output folder and login are kept).
 - `#Switches` alone goes back to the switches pagecap was started with.
-- All switches work on a `#Switches` line, except `-m`, which is ignored (the browser is chosen when pagecap starts). The same goes for a list given with `-f` when starting, one loaded with **l** at the menu, and one loaded at the first prompt with `-m`.
+- All switches work on a `#Switches` line, except `-m` and `-b`, which are ignored (the browser is chosen when pagecap starts). The same goes for a list given with `-f` when starting, one loaded with **l** at the menu, and one loaded at the first prompt with `-m`.
 - `-o`, `-u` and `-p` keep the values from the start unless the line gives others. With `-u`, a new browser session is started for these lines, and the password is only offered to the site of the first URL after it (as at the start). Without `-p` you are asked for the password when the file is read, before anything is captured. With `-m` on the start line, `-u` and `-p` are ignored, since you log in yourself.
 - URLs on a `#Switches` line are captured first, with that line's switches. `-f FILE` reads another list at that place (a list that includes itself is skipped); it is processed with the line's switches, and goes back to them when it ends.
 - `-s` and `-i` only count on the last `#Switches` line of the main list, so that they cannot end the batch early. With `-s` pagecap exits after the list instead of asking what next; with `-i` it asks what next even if input is not a terminal.

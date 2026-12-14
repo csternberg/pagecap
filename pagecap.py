@@ -18,7 +18,7 @@ from datetime import datetime
 import zlib
 from urllib.parse import urlsplit
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 WIDTH, HEIGHT = 1200, 900   # default page width, and the window height
 MIN_WIDTH, MAX_WIDTH = 100, 10000
@@ -376,8 +376,8 @@ def list_switches(line, manual):
         raise ValueError("-s cannot be used with -i")
     if given.password is not None and given.user is None:
         raise ValueError("-p needs -u")
-    if given.manual:
-        warn("note: -m is ignored on a #Switches line")
+    if given.manual or given.browse:
+        warn("note: -m and -b are ignored on a #Switches line")
 
     login = None
     if given.user is not None and manual:
@@ -475,6 +475,11 @@ def filter_pairs(pairs, problems=None):
 
 def related_hosts(a, b):
     return a == b or a.endswith("." + b) or b.endswith("." + a)
+
+
+def same_page(a, b):
+    """Are these the same address, apart from a #fragment and a final /?"""
+    return a.split("#")[0].rstrip("/") == b.split("#")[0].rstrip("/")
 
 
 def settle(page):
@@ -770,7 +775,7 @@ class Session:
     """
 
     def __init__(self, playwright, home, output, user=None, password=None, manual=False,
-                 base=None):
+                 base=None, browse=False):
         self.playwright = playwright
         # None for output and login means "as the run was started".
         self.base = base
@@ -782,6 +787,10 @@ class Session:
         self.can_ask = False         # set by run_session(): is there someone to ask?
         self.problems = []           # what went wrong, for the error log
         self.manual = manual
+        self.browse = browse         # -b: stop at the first page of each new site
+        self.sites = []              # hosts that the user has been through (-b)
+        self.skipped = []            # hosts that the user chose to skip (-b)
+        self.quit = False            # the user answered q at a -b stop
         self.nopdf = read_nopdf() if manual else set()   # sites where PDFs do not work (-m)
         self.pdf_ok = set()          # sites where the first PDF matched the window
         self.pdf_told = set()        # sites that the user has been told are skipped
@@ -1029,10 +1038,50 @@ class Session:
         self.problems.append(message)
         warn(message)
 
+    def in_hosts(self, url, hosts):
+        host = host_of(url).lower()
+        return any(related_hosts(host, other) for other in hosts)
+
+    def browse_site(self, url):
+        """The first page of a site (-b): the user gets past a disclaimer or a login by hand.
+
+        What the window shows afterwards is captured, then the requested page if it is another.
+        """
+        host = host_of(url).lower()
+        self.open(url)
+        print(f"New site: {host} is open in the window. Do what it asks of you there "
+              "(a disclaimer, a login).")
+        while True:
+            answer = ask("Press Enter to capture, s to skip this site, or q to quit: ")
+            if answer is None or answer.lower() == "q":
+                self.quit = True
+                return
+            if answer.lower() == "s":
+                self.skipped.append(host)
+                print(f"Skipping {host}.")
+                return
+            if answer == "":
+                break
+            print("Press Enter, or type s or q.")
+        self.sites.append(host)
+        page = self.current_page()
+        settle(page)
+        self.set_width(page)
+        shown = page.url
+        if not self.already_saved(shown):
+            self.save(page, shown)
+        if not same_page(shown, url) and not self.already_saved(url):
+            self.pause()
+            self.save(self.open(url), url)
+
     def capture(self, url):
         if self.already_saved(url):
             return True
+        if self.browse and self.in_hosts(url, self.skipped):
+            return True
         self.pause()
+        if self.browse and not self.in_hosts(url, self.sites):
+            return self.run(lambda: self.browse_site(url), url)
         return self.run(lambda: self.save(self.open(url), url), url)
 
     def capture_shown(self):
@@ -1040,6 +1089,7 @@ class Session:
             page = self.current_page()
             settle(page)
             self.set_width(page)
+            self.sites.append(host_of(page.url).lower())
             if not self.already_saved(page.url):
                 self.pause()
                 self.save(page, page.url)
@@ -1051,6 +1101,8 @@ def capture_all(session, urls, options=None):
     good = True
     try:
         for url in urls:
+            if session.quit:
+                break
             session.apply((options or {}).get(url, session.base), url)
             good &= session.capture(url)
     finally:
@@ -1094,7 +1146,7 @@ def menu(session):
         choices += ", p = capture the page shown"
         keys = "q, l, u or p"
     good = True
-    while session.browser.is_connected() and not session.stop:
+    while session.browser.is_connected() and not session.stop and not session.quit:
         answer = ask(f"{choices}: ")
         if answer is None or answer.lower() == "q":
             break
@@ -1126,6 +1178,7 @@ def run_session(session, urls, interactive, listed, silent=False, batch=False, o
         good = capture_all(session, urls, options)
     else:
         session.run(lambda: goto(session.current_page(), urls[0]), urls[0])
+        session.sites.append(host_of(urls[0]).lower())     # -b: this one is asked about here
         print("Log in in the browser window.")
         # With one URL, capture whatever the user has on screen. With a list, capture the list.
         what = f"the list ({len(urls)} pages)" if listed else "the page shown"
@@ -1144,7 +1197,7 @@ def run_session(session, urls, interactive, listed, silent=False, batch=False, o
                     break
             else:
                 print("Press Enter, or type l or q.")
-    if more:
+    if more and not session.quit:
         session.can_ask = True      # what is typed at the menu is not a batch
         good &= menu(session)
     return good
@@ -1239,6 +1292,9 @@ def build_parser(parser_class=argparse.ArgumentParser):
                         help="exit after the capture or the list, without asking what next")
     parser.add_argument("-m", "-M", "--manual", action="store_true",
                         help="open a browser window and log in yourself")
+    parser.add_argument("-b", "-B", "--browse", action="store_true",
+                        help="like -m, and stop at the first page of each new site, so that "
+                             "you can get past a disclaimer or a login in the window")
     parser.add_argument("-u", "-U", "--username", "--user", dest="user", metavar="NAME",
                         help="username, for pages behind a login")
     parser.add_argument("-p", "-P", "--password",
@@ -1291,6 +1347,8 @@ def run(argv=None):
         parser.error("-p needs -u")
     if args.silent and args.interactive:
         parser.error("-s cannot be used with -i")
+    if args.browse:
+        args.manual = True      # -b needs the window
     if args.manual and args.user is not None:
         parser.error("-m cannot be used with -u: you log in yourself in the window")
 
@@ -1324,7 +1382,7 @@ def run(argv=None):
     try:
         with sync_playwright() as playwright:
             session = Session(playwright, urls[0], args.output, args.user, password, args.manual,
-                              options_from(args))
+                              options_from(args), browse=args.browse)
             try:
                 listed = bool(args.file) or len(urls) > 1
                 good &= run_session(session, urls, args.interactive or list_interactive, listed,

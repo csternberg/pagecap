@@ -1,6 +1,6 @@
 # pagecap
 
-Save a whole web page, including the parts you would have to scroll to, as one PNG.
+Save a whole web page, including the parts you would have to scroll to, as one picture: a JPG by default (quality 90, small files), or a PNG with `-g p` (lossless, so fine text and sharp edges stay crisp, but larger files).
 
 ## Install
 
@@ -19,17 +19,17 @@ If Playwright or its Chromium browser is missing when you run pagecap, it offers
 python pagecap.py https://en.wikipedia.org/wiki/Screenshot
 ```
 
-This writes `en.wikipedia.org-wiki-Screenshot.png` to the current directory. Existing files are never overwritten: the next capture becomes `...-2.png`, then `...-3.png`.
+This writes `en.wikipedia.org-wiki-Screenshot.jpg` to the current directory. Existing files are never overwritten: the next capture becomes `...-2.jpg`, then `...-3.jpg`.
 
 | Switch | Meaning |
 |---|---|
 | `-m`, `--manual` | Open a browser window and log in yourself |
 | `-b`, `--browse` | Like `-m`, and stop at the first page of each new site, so that you can get past a disclaimer or a login in the window |
 | `-f`, `--file` | Text file with URLs in it (see [list files](#list-files)) |
-| `-o`, `--output` | Folder for the PNG files, created if needed (default: current folder) |
-| `-n`, `--nolimit` `[PX]` | Capture pages taller than 30,000 px, as one PNG or in chunks |
+| `-o`, `--output` | Folder for the picture files, created if needed (default: current folder) |
+| `-n`, `--nolimit` `[PX]` | Capture pages taller than 30,000 px, as one picture or in chunks |
 | `-w`, `--width` `PX` | Width of the browser window in pixels, 100 to 10000 (default: 1200) |
-| `-g`, `--image` | With `-t`, `-c` or `-e`: save the PNG as well |
+| `-g`, `--image` `j`\|`p` | The picture format: `j` for JPG (the default) or `p` for PNG. With `-t`, `-c` or `-e`, no picture is saved unless `-g` is given. `-g` alone is an error |
 | `-t`, `--text` | Also save the text of the page as a `.txt` file |
 | `-c`, `--ocr` | Like `--text`, and also read the text inside the images |
 | `-e`, `--pdf` | Also save a PDF of the page, with its text and links |
@@ -107,20 +107,20 @@ python pagecap.py -n https://site/page
 python pagecap.py -n 20000 https://site/page
 ```
 
-- **`-n` alone** saves the whole page as one PNG. Many viewers have trouble opening very tall pictures, and pagecap warns about it. Above 150,000 px the picture has to be joined from slices, which needs Pillow; pagecap offers to install it.
-- **`-n PX`** saves the whole page as `name-part01.png`, `name-part02.png`, and so on, each at most PX px high (at least 100). A page that fits in one chunk keeps its normal name.
+- **`-n` alone** saves the whole page as one picture. Many viewers have trouble opening very tall pictures, and pagecap warns about it. A JPG cannot be taller than 65,535 px, so a page taller than 65,000 px is saved in parts of 65,000 px (`name-part01.jpg`, ...) with a note; use `-g p` to get one PNG. Above 150,000 px a PNG has to be joined from slices, which needs Pillow; pagecap offers to install it.
+- **`-n PX`** saves the whole page as `name-part01.jpg`, `name-part02.jpg`, and so on, each at most PX px high (at least 100). A page that fits in one chunk keeps its normal name.
 
 Even with `-n`, pagecap stops at 1,000,000 px, because some pages keep growing for as long as you scroll.
 
 ### Text, OCR and PDF
 
-These add files named like the PNG (`name.txt`, `name.pdf`). When any of them is given, the PNG is **not** saved unless you also give `-g` (`--image`); without them the PNG is always saved. (`-i` was already taken by `--interactive`.) Existing files are never overwritten, as for PNG files. A page saved in chunks still gets one text file and one PDF. With `-x`, files that already exist are not made again, but missing ones are: if the PNG exists and you ask for `-g -t -e`, only the text file and the PDF are saved.
+These add files named like the picture (`name.txt`, `name.pdf`). When any of them is given, no picture is saved unless you also give `-g j` (JPG) or `-g p` (PNG); without them a JPG is always saved. (`-i` was already taken by `--interactive`.) Existing files are never overwritten, as for JPG files. A page saved in chunks still gets one text file and one PDF. With `-x`, files that already exist are not made again, but missing ones are: if the JPG exists and you ask for `-g -t -e`, only the text file and the PDF are saved.
 
 - **`-t`** saves the text of the page exactly as the browser has it, without OCR.
 - **`-c`** is for pages with text inside pictures that `-t` does not give. It saves the text, and then reads each picture on the page that is big enough to hold text (at least 40 px, at most 100 per page) and puts what it finds at the picture's place, as `[image text: name]`. It uses [RapidOCR](https://pypi.org/project/rapidocr-onnxruntime/), which pagecap offers to install the first time. It reads the pictures one by one, not the whole screenshot, so a very tall page is no problem. The text is read as Chinese and English; other languages come out less well.
-- **`-e`** saves a PDF made by the browser itself, so its text can be selected and its links can be clicked. It looks like the page on a screen, not like a printout. A page taller than about 18,000 px is cut into several PDF pages. `-l` leaves the links out (they look the same but cannot be clicked). With `-m`, Chromium cannot print from the window you log in in, so pagecap opens the page again in a hidden browser that has your login cookies (kept in memory) and prints that. Some sites show a hidden browser something else, such as a "verifying you are not a bot" page. So the first PDF of each site is checked: if the words in it hardly match those of the page in your window (less than half), it is not saved, a warning is printed, and no more PDFs are made for that site. The host name is added to `.pagecap-nopdf.txt` in your home folder, so later runs skip PDFs for it without trying; delete its line to try again. The PNG and the text file come from your window, so they are not affected. If `-e` is the only output asked for, such a page then gives no file at all and is reported as failed; add `-g` to get the PNG. A page whose content depends on what you did in the window (a form you filled in, say) may also differ from what you see.
+- **`-e`** saves a PDF made by the browser itself, so its text can be selected and its links can be clicked. It looks like the page on a screen, not like a printout. A page taller than about 18,000 px is cut into several PDF pages. `-l` leaves the links out (they look the same but cannot be clicked). With `-m`, Chromium cannot print from the window you log in in, so pagecap opens the page again in a hidden browser that has your login cookies (kept in memory) and prints that. Some sites show a hidden browser something else, such as a "verifying you are not a bot" page. So the first PDF of each site is checked: if the words in it hardly match those of the page in your window (less than half), it is not saved, a warning is printed, and no more PDFs are made for that site. The host name is added to `.pagecap-nopdf.txt` in your home folder, so later runs skip PDFs for it without trying; delete its line to try again. The picture and the text file come from your window, so they are not affected. If `-e` is the only output asked for, such a page then gives no file at all and is reported as failed; add `-g j` or `-g p` to get the picture. A page whose content depends on what you did in the window (a form you filled in, say) may also differ from what you see.
 
-If one of these fails, the PNG (if one is saved) is kept, and the error is reported (and logged, with `-f`).
+If one of these fails, the picture (if one is saved) is kept, and the error is reported (and logged, with `-f`).
 
 ```powershell
 python pagecap.py -t -e https://site/page
@@ -130,7 +130,7 @@ python pagecap.py -t -e https://site/page
 
 `-d X` waits X seconds (decimals are fine) before each capture except the first, which is kind to servers that limit how fast you may fetch pages.
 
-`-x` checks the output folder before the page is even loaded, so a long list can be run again to fetch only what is missing. If every file asked for (PNG, `-t` text, `-e` PDF) exists, the page is skipped. If only some exist, the page is loaded and just the missing kinds are saved, with a note saying which. A page saved in chunks counts as having its PNG if any `name-partNN.png` exists. Skipped pages are reported and are not counted as failures. Without `-x`, an existing file is never overwritten but a new `-2` file is written.
+`-x` checks the output folder before the page is even loaded, so a long list can be run again to fetch only what is missing. If every file asked for (the picture, `-t` text, `-e` PDF) exists, the page is skipped. If only some exist, the page is loaded and just the missing kinds are saved, with a note saying which. A page saved in chunks counts as having its picture if any `name-partNN` file of the right format exists. Skipped pages are reported and are not counted as failures. Without `-x`, an existing file is never overwritten but a new `-2` file is written.
 
 ```powershell
 python pagecap.py -x -d 2 -s -o shots -f urls.txt
@@ -233,4 +233,4 @@ The exit code is 0 when everything was captured, 1 when something failed, 2 for 
 - Cookie banners and popups appear in the picture.
 - Panels that scroll inside the page are not expanded, only the page itself.
 - Some sites block automated browsers, also with `-m`.
-- The PNG is a picture: its text cannot be selected or searched. Use `-t`, `-c` or `-e` for that.
+- The picture's text cannot be selected or searched. Use `-t`, `-c` or `-e` for that.

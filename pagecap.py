@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pagecap - save a whole web page, including the parts below the fold, as one PNG."""
+"""pagecap - save a whole web page, including the parts below the fold, as one picture."""
 
 import argparse
 import contextlib
@@ -9,8 +9,8 @@ import importlib
 import io
 import os
 import re
-import struct
 import subprocess
+import struct
 import sys
 import time
 from collections import namedtuple
@@ -18,19 +18,21 @@ from datetime import datetime
 import zlib
 from urllib.parse import urlsplit
 
-__version__ = "2.5.0"
+__version__ = "3.1.0"
 
 WIDTH, HEIGHT = 1200, 900   # default page width, and the window height
 MIN_WIDTH, MAX_WIDTH = 100, 10000
 MAX_HEIGHT = 30000          # default cut-off
-SAFE_HEIGHT = 150000        # Chromium renders one screenshot correctly at least this far
+SAFE_HEIGHT = 150000        # Chromium renders one PNG screenshot correctly at least this far
+MAX_JPG_HEIGHT = 65000      # a JPEG cannot be taller than 65,535 px
+JPG_QUALITY = 90            # 1 to 100
 RUNAWAY_HEIGHT = 1000000    # even without a limit, stop pages that never end
 MIN_CHUNK = 100
 PDF_SIMILARITY = 0.5        # below this share of the same words, a PDF is not the page that was seen
 MIN_OCR_SIZE = 40           # px; smaller images are icons, not text
 MAX_OCR_IMAGES = 100        # per page
 MAX_PDF_PAGE = 18000        # px; Chromium cannot make a PDF page taller than about 200 in
-MAX_NAME = 200              # characters, before ".png"
+MAX_NAME = 200              # characters, before the extension
 MAX_PATH = 240              # keeps clear of the Windows limit of 260
 LOAD_TIMEOUT = 60000        # milliseconds
 SETTLE_TIMEOUT = 10000
@@ -238,7 +240,7 @@ def check_url(text):
     return stripped if "://" in stripped and not stripped.endswith("://") else url
 
 
-def png_name(url, limit=MAX_NAME):
+def image_name(url, limit=MAX_NAME, extension=".jpg"):
     """Name the file after the URL: no scheme or credentials, '/' becomes '-'."""
     name = without_credentials(url).split("://", 1)[1].rstrip("/")
     # Windows also forbids these characters in file names.
@@ -248,7 +250,7 @@ def png_name(url, limit=MAX_NAME):
     if len(name) > limit:
         digest = hashlib.sha1(url.encode("utf-8", "replace")).hexdigest()[:8]
         name = f"{name[:limit - 9]}-{digest}"
-    return (name or "page") + ".png"
+    return (name or "page") + extension
 
 
 def prepare_output(directory):
@@ -260,15 +262,15 @@ def prepare_output(directory):
     os.remove(probe)
 
 
-def write_png(directory, name, image):
+def write_image(directory, name, image):
     """Write image under name, or name-2, name-3... Existing files are never replaced."""
     partial = os.path.join(directory, f".pagecap-{os.getpid()}.part")
     try:
         with open(partial, "wb") as handle:
             handle.write(image)
-        stem = name[:-4]
+        stem, extension = name[:-4], name[-4:]
         for number in range(1, 10000):
-            target = os.path.join(directory, name if number == 1 else f"{stem}-{number}.png")
+            target = os.path.join(directory, name if number == 1 else f"{stem}-{number}{extension}")
             try:
                 open(target, "xb").close()      # claims the name
             except FileExistsError:
@@ -595,9 +597,10 @@ def load_page_fully(page, limit):
     return width, height, incomplete
 
 
-def shoot(page, width, top, height):
-    """PNG bytes of one horizontal slice of the page."""
-    return page.screenshot(full_page=True, timeout=SHOT_TIMEOUT,
+def shoot(page, width, top, height, fmt="jpg"):
+    """Bytes (JPG or PNG) of one horizontal slice of the page."""
+    options = {"type": "jpeg", "quality": JPG_QUALITY} if fmt == "jpg" else {"type": "png"}
+    return page.screenshot(full_page=True, timeout=SHOT_TIMEOUT, **options,
                            clip={"x": 0, "y": top, "width": width, "height": height})
 
 
@@ -622,7 +625,7 @@ def stitch(page, width, height):
     data = []
     for top in range(0, height, MAX_HEIGHT):
         tile = image_module.open(io.BytesIO(
-            shoot(page, width, top, min(MAX_HEIGHT, height - top)))).convert("RGB")
+            shoot(page, width, top, min(MAX_HEIGHT, height - top), "png"))).convert("RGB")
         pixels, row = tile.tobytes(), tile.width * 3
         for offset in range(0, len(pixels), row):      # 0 = row stored unfiltered
             data.append(compressor.compress(b"\0" + pixels[offset:offset + row]))
@@ -657,9 +660,9 @@ def ocr_engine():
             return OCR_ENGINE
 
 
-def ocr_text(engine, png):
+def ocr_text(engine, shot):
     """The text found in a picture, one line per line of text."""
-    found, _ = engine(png)
+    found, _ = engine(shot)
     return "\n".join(line[1] for line in found or [])
 
 
@@ -671,8 +674,8 @@ def page_text(page, ocr=False):
     for number, image in enumerate(data["images"]):
         found = ""
         try:
-            png = page.locator("img").nth(image["index"]).screenshot(timeout=15000)
-            found = ocr_text(engine, png)
+            shot = page.locator("img").nth(image["index"]).screenshot(timeout=15000)
+            found = ocr_text(engine, shot)
         except (PlaywrightError, OSError, ValueError, RuntimeError) as error:
             warn(f"warning: no OCR of {image['src'][:80]}: {explain(error)}")
         label = image["alt"] or os.path.basename(urlsplit(image["src"]).path) or "image"
@@ -725,33 +728,38 @@ def page_pdf(page, links=True):
                     margin={"top": "0", "bottom": "0", "left": "0", "right": "0"})
 
 
-def screenshots(page, nolimit=None, png=True):
-    """Return how many PNGs the page needs, a generator of their bytes, and whether some
-    images had not finished loading."""
+def screenshots(page, nolimit=None, fmt="jpg"):
+    """Return how many pictures the page needs, a generator of their bytes, and whether some
+    images had not finished loading. fmt is "jpg" or "png", or None to only load the page."""
     unlimited, chunk = nolimit is not None, nolimit or None
     limit = RUNAWAY_HEIGHT if unlimited else MAX_HEIGHT
     width, height, incomplete = load_page_fully(page, limit)
-    if not png:
+    if not fmt:
         return 0, iter(()), incomplete
     if height > limit:
         hint = "" if unlimited else "; use -n to get all of it"
         warn(f"warning: page is {height} px tall, cut off at {limit}{hint}")
         height = limit
 
+    if fmt == "jpg" and height > MAX_JPG_HEIGHT and (chunk is None or chunk > MAX_JPG_HEIGHT):
+        chunk = MAX_JPG_HEIGHT      # one JPG cannot be taller
+        warn(f"note: a JPG cannot be taller than {MAX_JPG_HEIGHT} px, so the page is saved "
+             "in parts (use -g p for one PNG)")
     tallest = min(height, chunk or height)
     if tallest > MAX_HEIGHT:
-        warn(f"warning: the PNG is {tallest} px tall and may be difficult to open")
+        warn(f"warning: the picture is {tallest} px tall and may be difficult to open")
 
     if chunk is not None and height > chunk:
         tops = range(0, height, chunk)
         return (len(tops),
-                (shoot(page, width, top, min(chunk, height - top)) for top in tops), incomplete)
+                (shoot(page, width, top, min(chunk, height - top), fmt) for top in tops),
+                incomplete)
 
     def whole():
-        if height > SAFE_HEIGHT:
+        if fmt == "png" and height > SAFE_HEIGHT:
             yield stitch(page, width, height)
         else:
-            yield shoot(page, width, 0, height)
+            yield shoot(page, width, 0, height, fmt)
     return 1, whole(), incomplete
 
 
@@ -759,11 +767,11 @@ def part_names(directory, name, count):
     """Names for a page saved in several files, none of which exists yet."""
     if count == 1:
         return [name]
-    base, number = name[:-4], 1
+    base, extension, number = name[:-4], name[-4:], 1
     digits = max(2, len(str(count)))
     while True:
         stem = base if number == 1 else f"{base}-{number}"
-        names = [f"{stem}-part{part:0{digits}}.png" for part in range(1, count + 1)]
+        names = [f"{stem}-part{part:0{digits}}{extension}" for part in range(1, count + 1)]
         if not any(os.path.exists(os.path.join(directory, each)) for each in names):
             return names
         number += 1
@@ -846,8 +854,9 @@ class Session:
         self.width = options.width       # page width in pixels
         self.pdf, self.text, self.ocr, self.links = (options.pdf, options.text, options.ocr,
                                                     options.links)
-        # -t, -c and -e replace the PNG, unless -g asks for it as well.
-        self.png = options.image or not (options.pdf or options.text)
+        # -t, -c and -e replace the picture, unless -g asks for it as well.
+        self.format = options.image or (None if options.pdf or options.text else "jpg")
+        self.picture = self.format is not None
         self.output = options.output or self.base_output
         login = options.login or self.base_login
         if login != ((self.user, self.password) if self.user is not None else None):
@@ -910,27 +919,29 @@ class Session:
 
     def file_name(self, url):
         room = MAX_PATH - len(os.path.abspath(self.output))
-        return png_name(url, max(32, min(MAX_NAME, room)))
+        return image_name(url, max(32, min(MAX_NAME, room)), "." + (self.format or "jpg"))
 
     def missing_kinds(self, url):
-        """What has to be saved for url, as (png, pdf, text). None means nothing: skip it.
+        """What has to be saved for url, as (picture, pdf, text). None means nothing: skip it.
 
         With -x, a file that exists is not made again, but one that is missing still is.
         """
-        wanted = (self.png, self.pdf, self.text)
+        wanted = (self.picture, self.pdf, self.text)
         if not self.exclude or "://" not in url:
             return wanted
         stem = self.file_name(url)[:-4]
-        part = re.compile(re.escape(stem) + r"(-\d+)?-part\d+\.png", re.IGNORECASE)
+        extension = "." + (self.format or "jpg")
+        part = re.compile(re.escape(stem) + r"(-\d+)?-part\d+" + re.escape(extension),
+                          re.IGNORECASE)
         try:
             names = os.listdir(self.output)
         except OSError:
             return wanted
         lower = {each.lower(): each for each in names}
-        png = [each for each in names if part.fullmatch(each)]
-        if stem.lower() + ".png" in lower:
-            png.append(lower[stem.lower() + ".png"])
-        have = (png, [lower[stem.lower() + ".pdf"]] if stem.lower() + ".pdf" in lower else [],
+        picture = [each for each in names if part.fullmatch(each)]
+        if stem.lower() + extension in lower:
+            picture.append(lower[stem.lower() + extension])
+        have = (picture, [lower[stem.lower() + ".pdf"]] if stem.lower() + ".pdf" in lower else [],
                 [lower[stem.lower() + ".txt"]] if stem.lower() + ".txt" in lower else [])
         existing = [found[0] for found, used in zip(have, wanted) if used and found]
         if not existing:
@@ -940,7 +951,8 @@ class Session:
         if not any(need):
             warn(f"skipping {shown}: {existing[0]} already exists")
             return None
-        what = [word for word, missing in zip(("PNG", "PDF", "text file"), need) if missing]
+        what = [word for word, missing in zip(((self.format or "jpg").upper(), "PDF", "text file"),
+                                              need) if missing]
         warn(f"note: {shown}: {existing[0]} already exists; saving only the {' and the '.join(what)}")
         return need
 
@@ -962,20 +974,21 @@ class Session:
         self.captured_before = True
 
     def save(self, page, url, kinds=None):
-        """Write the page to PNG files named after url, and report their names.
+        """Write the page to picture files named after url, and report their names.
 
-        kinds is (png, pdf, text): what to write. By default, what was asked for.
+        kinds is (picture, pdf, text): what to write. By default, what was asked for.
         """
         if "://" not in url:
             raise CaptureError("there is no web page to capture")
-        png, pdf, text = kinds or (self.png, self.pdf, self.text)
+        picture, pdf, text = kinds or (self.picture, self.pdf, self.text)
         name = self.file_name(url)
-        count, images, incomplete = screenshots(page, self.nolimit, png)
+        fmt = self.format if picture else None
+        count, images, incomplete = screenshots(page, self.nolimit, fmt)
         while incomplete and self.wants_retry():
             page.reload(wait_until="load", timeout=LOAD_TIMEOUT)
             settle(page)
-            count, images, incomplete = screenshots(page, self.nolimit, png)
-        if not png:
+            count, images, incomplete = screenshots(page, self.nolimit, fmt)
+        if not picture:
             self.save_extras(page, name[:-4], kinds)
             return
         names = part_names(self.output, name, count)
@@ -983,19 +996,19 @@ class Session:
             warn(f"note: parts of {name[:-4]} already exist")
         targets = []
         for each, image in zip(names, images):
-            target = write_png(self.output, each, image)
+            target = write_image(self.output, each, image)
             if os.path.basename(target) != each:
                 warn(f"note: {each} already exists")
             print(os.path.normpath(target))
             targets.append(target)
-        # One text file and one PDF for the page, even if the PNG came in parts.
+        # One text file and one PDF for the page, even if the JPG came in parts.
         stem = os.path.basename(targets[0])[:-4] if count == 1 else name[:-4]
         self.save_extras(page, stem, kinds)
 
     def save_extras(self, page, stem, kinds=None):
-        """Write the text file and the PDF that were asked for next to the PNG files."""
+        """Write the text file and the PDF that were asked for next to the pictures."""
         failed = []
-        png, pdf, text = kinds or (self.png, self.pdf, self.text)
+        picture, pdf, text = kinds or (self.picture, self.pdf, self.text)
         if text:
             try:
                 self.write_extra(stem + ".txt",
@@ -1007,13 +1020,13 @@ class Session:
                 data = self.manual_pdf(page) if self.manual else page_pdf(page, self.links)
                 if data:
                     self.write_extra(stem + ".pdf", data)
-                elif not (png or text):
+                elif not (picture or text):
                     raise CaptureError("no PDF for this site, and nothing else was asked for "
-                                       "(use -g to save the PNG)")
+                                       "(use -g j or -g p to save the picture)")
             except (PlaywrightError, OSError, CaptureError) as error:
                 failed.append(f"the PDF: {explain(error)}")
         if failed:
-            raise CaptureError(("the PNG was saved, but " if png else "") + "; ".join(failed))
+            raise CaptureError((f"the {self.format.upper()} was saved, but " if picture else "") + "; ".join(failed))
 
     def manual_pdf(self, page):
         """A PDF for the -m browser window, which Chromium cannot print from: load the same page
@@ -1053,7 +1066,7 @@ class Session:
             hidden.close()
 
     def write_extra(self, name, data):
-        target = write_png(self.output, name, data)
+        target = write_image(self.output, name, data)
         if os.path.basename(target) != name:
             warn(f"note: {name} already exists")
         print(os.path.normpath(target))
@@ -1254,7 +1267,7 @@ def run_session(session, urls, interactive, listed, silent=False, batch=False, o
 # --- command line ----------------------------------------------------------
 
 def chunk_size(text):
-    """The value of -n: 0 for one PNG of any height, else the largest height of a chunk."""
+    """The value of -n: 0 for one picture of any height, else the largest height of a chunk."""
     if not text.isdigit() or 0 < int(text) < MIN_CHUNK:
         raise argparse.ArgumentTypeError(f"needs a whole number of pixels, at least {MIN_CHUNK}")
     return int(text)
@@ -1284,11 +1297,24 @@ def add_default_chunk(argv):
     result = []
     for position, word in enumerate(argv):
         result.append(word)
-        if word == "--nolimit" or re.fullmatch(r"-[hHiIsSmMvVxXrReEtTcClLgG]*[nN]", word):
+        if word == "--nolimit" or re.fullmatch(r"-[hHiIsSmMvVxXrReEtTcClL]*[nN]", word):
             following = argv[position + 1] if position + 1 < len(argv) else ""
             if not re.fullmatch(r"-?\d[\d.,]*(px|k)?", following):
                 result.append("0")
     return result
+
+
+class ImageFormat(argparse.Action):
+    """The value of -g: j (JPG) or p (PNG). It must be given."""
+
+    FORMATS = {"j": "jpg", "jpg": "jpg", "p": "png", "png": "png"}
+
+    def __call__(self, parser, namespace, value, option_string=None):
+        kind = self.FORMATS.get((value or "").lower())
+        if kind is None:
+            given = f", not {value!r}" if value else ""
+            parser.error(f"{option_string} needs j (JPG) or p (PNG), as in {option_string} j{given}")
+        setattr(namespace, self.dest, kind)
 
 
 class QuietParser(argparse.ArgumentParser):
@@ -1301,27 +1327,29 @@ class QuietParser(argparse.ArgumentParser):
 def build_parser(parser_class=argparse.ArgumentParser):
     parser = parser_class(
         prog="pagecap", add_help=False,   # help is added below, to get -H as well
-        description="Save whole web pages as PNG files, named after their URLs. "
+        description="Save whole web pages as JPG (or PNG) files, named after their URLs. "
                     "Existing files are never overwritten.")
     parser.add_argument("-h", "-H", "--help", action="help", help="show this help and exit")
     parser.add_argument("urls", nargs="*", metavar="url",
                         help="pages to capture; https:// is assumed if no scheme is given")
     parser.add_argument("-f", "-F", "--file", help="text file with URLs in it; other text is ignored")
     parser.add_argument("-o", "-O", "--output", default=".", metavar="FOLDER",
-                        help="where to put the PNG files (default: the current folder)")
+                        help="where to put the picture files (default: the current folder)")
     parser.add_argument("-i", "-I", "--interactive", action="store_true",
                         help="ask what to do next even if input is not a terminal")
     parser.add_argument("-n", "-N", "--nolimit", nargs="?", type=chunk_size, metavar="PX",
-                        help=f"do not cut pages off at {MAX_HEIGHT} px. Alone: one PNG, however "
-                             "tall (it may be difficult to open). With PX: several PNG files, "
+                        help=f"do not cut pages off at {MAX_HEIGHT} px. Alone: one picture "
+                             f"(it may be difficult to open; a JPG holds at most {MAX_JPG_HEIGHT} "
+                             "px, so a taller page is saved in parts unless -g p is used). "
+                             "With PX: several files, "
                              "each at most PX px high")
     parser.add_argument("-d", "-D", "--delay", type=seconds, default=0, metavar="X",
                         help="wait X seconds between captures (default: 0)")
     parser.add_argument("-w", "-W", "--width", type=pixels, default=WIDTH, metavar="PX",
                         help=f"width of the browser window in pixels (default: {WIDTH})")
-    parser.add_argument("-g", "-G", "--image", action="store_true",
-                        help="with -t, -c or -e: save the PNG as well (without them it is always "
-                             "saved)")
+    parser.add_argument("-g", "-G", "--image", nargs="?", action=ImageFormat, metavar="j|p",
+                        help="the picture format: j for JPG (the default) or p for PNG. With "
+                             "-t, -c or -e no picture is saved unless -g is given")
     parser.add_argument("-e", "-E", "--pdf", action="store_true",
                         help="also save a PDF of the page, with its text and links")
     parser.add_argument("-l", "-L", "--nolinks", dest="links", action="store_false",
@@ -1332,7 +1360,7 @@ def build_parser(parser_class=argparse.ArgumentParser):
                         help="like --text, and also read the text inside the images "
                              "(uses RapidOCR, offered for installation)")
     parser.add_argument("-x", "-X", "--exclude", action="store_true",
-                        help="skip pages whose PNG file already exists in the output folder")
+                        help="skip pages whose picture file already exists in the output folder")
     parser.add_argument("-r", "-R", "--retry", action="store_true",
                         help="if some images did not load, ask whether to load the page again "
                              "(not asked for a list given with -f: then the answer is no)")

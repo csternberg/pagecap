@@ -29,7 +29,7 @@ This writes `en.wikipedia.org-wiki-Screenshot.jpg` to the current directory. Exi
 | `-o`, `--output` | Folder for the picture files, created if needed (default: current folder) |
 | `-n`, `--nolimit` `[PX]` | Capture pages taller than 30,000 px, as one picture or in chunks |
 | `-w`, `--width` `PX` | Width of the browser window in pixels, 100 to 10000 (default: 1200) |
-| `-g`, `--image` `j`\|`p` | The picture format: `j` for JPG (the default) or `p` for PNG. With `-t`, `-c` or `-e`, no picture is saved unless `-g` is given. `-g` alone is an error |
+| `-g`, `--image` `j`\|`p` | The picture format: `j` for JPG (the default) or `p` for PNG. With `-t`, `-c` or `-e`, no picture is saved unless `-g` is given. Asked for if left out |
 | `-t`, `--text` | Also save the text of the page as a `.txt` file |
 | `-c`, `--ocr` | Like `--text`, and also read the text inside the images |
 | `-e`, `--pdf` | Also save a PDF of the page, with its text and links |
@@ -62,6 +62,31 @@ In `urls.txt`, empty lines and lines starting with `#` are skipped (except [`#Sw
 
 The password is only offered to the site of the first URL (and its parent or sub domains). Pages elsewhere are captured as a visitor sees them.
 
+### Commenting out part of a list
+
+A line that starts with `---` opens a block, and the next line that starts with `---` closes it. Both lines and everything between them are ignored, including URLs, `#Switches` lines and `-`/`--` rules.
+
+```
+https://site/captured
+--- not today
+https://site/ignored
+---
+https://site/captured-too
+```
+
+If a block is never closed, the rest of the file is ignored and pagecap says so.
+
+### Leaving pages out of a list
+
+A dash written directly against a URL turns it into a rule:
+
+| Line in the list | Effect |
+|---|---|
+| `-http://www.dr.dk` | Not captured, and `http://www.dr.dk` is skipped in the lines **below** too. Only that exact address: other pages of the site, and `https://`, are still captured. |
+| `--http://dr.dk` | Every address on `dr.dk` and its subdomains (`www.dr.dk`, `members.dr.dk`, ...) is skipped, **anywhere** in the list, also above this line. `http` or `https`, a path and a leading `www.` in the rule make no difference. |
+
+A `-` rule must be at the start of its line; `--` works anywhere in a line. Either way nothing else on that line is captured. A dash followed by a space (`- http://...`) is an ordinary bullet, and its URL is captured. The rules also cover lists read with `-f` on a `#Switches` line (from the `-` line on, or everywhere for `--`), but not URLs typed on the command line.
+
 The password and login are held in memory while pagecap runs. Nothing is saved for the next run.
 
 ### Manual login
@@ -70,7 +95,7 @@ The password and login are held in memory while pagecap runs. Nothing is saved f
 python pagecap.py -m https://site/page
 ```
 
-A browser window opens. Log in there, then press Enter in PowerShell. With one URL, that captures the page shown in the newest tab, named after its address. With several URLs or `-f`, it captures the whole list. Instead of Enter you can type **l** and the name of a [list file](#switches-inside-a-list-file) to capture that list with the login you just made, or **q** to quit.
+The URL is optional: `python pagecap.py -m` opens an empty browser window, where you type the address yourself. A browser window opens. Log in there, then press Enter in PowerShell. With one URL, that captures the page shown in the newest tab, named after its address. With several URLs or `-f`, it captures the whole list. Instead of Enter you can type **l** and the name of a [list file](#switches-inside-a-list-file) to capture that list with the login you just made, or **q** to quit.
 
 Use `-m` for two-step logins, single sign-on and one-time codes.
 
@@ -161,7 +186,8 @@ https://site/e
 - `-o`, `-u` and `-p` keep the values from the start unless the line gives others. With `-u`, a new browser session is started for these lines, and the password is only offered to the site of the first URL after it (as at the start). Without `-p` you are asked for the password when the file is read, before anything is captured. With `-m` on the start line, `-u` and `-p` are ignored, since you log in yourself.
 - URLs on a `#Switches` line are captured first, with that line's switches. `-f FILE` reads another list at that place (a list that includes itself is skipped); it is processed with the line's switches, and goes back to them when it ends.
 - `-s` and `-i` only count on the last `#Switches` line of the main list, so that they cannot end the batch early. With `-s` pagecap exits after the list instead of asking what next; with `-i` it asks what next even if input is not a terminal.
-- A `#Switches` line that cannot be read is reported (passwords left out) (and goes in the error log) and the lines below keep the previous switches. Other lines starting with `#` are comments.
+- If `-g`, `-o`, `-w` or `-d` has no value (on a `#Switches` line or the command line), pagecap stops and asks for it before it captures anything. A wrong answer is asked again; with no answer (Ctrl+C, or no more input) the run ends.
+- A `#Switches` line that cannot be read for another reason is reported (passwords left out) (and goes in the error log) and the lines below keep the previous switches. Other lines starting with `#` are comments.
 
 ### Images that do not load
 

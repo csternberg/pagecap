@@ -18,7 +18,7 @@ from datetime import datetime
 import zlib
 from urllib.parse import urlsplit
 
-__version__ = "3.1.0"
+__version__ = "3.6.0"
 
 WIDTH, HEIGHT = 1200, 900   # default page width, and the window height
 MIN_WIDTH, MAX_WIDTH = 100, 10000
@@ -315,8 +315,83 @@ def urls_in_line(line):
     return [trim_link(found) for found in URL_IN_TEXT.findall(line)]
 
 
+# A dash written directly against an address turns it into a rule about what not to capture.
+# "- http://..." with a space is an ordinary bullet, and its address is captured.
+SKIP_SITE = re.compile(r"(?i)(?<!\S)--(?=https?:|file://)")      # anywhere in the line
+SKIP_URL = re.compile(r"(?i)^-(?=https?:|file://)")               # at the start of the line
+
+
+def url_key(url):
+    """What two checked URLs are compared by: scheme and host ignore case, the rest does not."""
+    parts = urlsplit(url)
+    return parts._replace(scheme=parts.scheme.lower(), netloc=parts.netloc.lower()).geturl()
+
+
+def host_name(url):
+    return (urlsplit(url).hostname or "").rstrip(".")
+
+
+class Skips:
+    """The "-URL" and "--URL" lines of a list file and the lists it includes."""
+
+    def __init__(self):
+        self.urls = set()       # "-URL": this address, in the lines below
+        self.domains = set()    # "--URL": the whole domain, in every line
+        self.count = 0
+
+    def add(self, line, problems=None):
+        """Take the rules of a line. Return False if it is an ordinary line."""
+        sites = list(SKIP_SITE.finditer(line))
+        marks = sites or list(filter(None, [SKIP_URL.match(line)]))
+        if not marks:
+            return False
+        # Only an address written against the dashes is a rule; the rest of the line is ignored.
+        for mark in marks:
+            text = trim_link(URL_IN_TEXT.match(line, mark.end()).group())
+            try:
+                url = check_url(text)
+                if not sites:
+                    self.urls.add(url_key(url))
+                    continue
+                domain = host_name(url)
+                if not domain:
+                    raise ValueError("it has no host name to skip")
+                self.domains.add(domain[4:] if domain.startswith("www.") else domain)
+            except ValueError as error:
+                warn(f"ignoring the rule for {text!r}: {error}")
+                if problems is not None:
+                    problems.append(f"{text}: {error}")
+        return True
+
+    def wanted(self, text, urls=True, domains=True):
+        try:
+            url = check_url(text)
+        except ValueError:
+            return True         # filter_urls() reports it
+        host = host_name(url)
+        skipped = (urls and url_key(url) in self.urls) or (domains and any(
+            host == domain or host.endswith("." + domain) for domain in self.domains))
+        self.count += skipped
+        return not skipped
+
+
+def without_blocks(lines, path):
+    """lines without the blocks from a "---" line up to and including the next one."""
+    kept, opened = [], None
+    for number, line in enumerate(lines, 1):
+        if line.startswith("---"):
+            opened = None if opened else number
+        elif not opened:
+            kept.append(line)
+    if opened:
+        warn(f"note: {path}: the --- on line {opened} is never closed, "
+             "so everything after it is ignored")
+    return kept
+
+
 def read_url_file(path):
-    """The lines of a list file. Empty lines and comments (lines starting with #) are skipped.
+    """The lines of a list file. Empty lines, comments (lines starting with #) and "---" blocks
+    are skipped.
 
     "#Switches" lines are kept; see plan_list(). The URLs in a line are found by urls_in_line().
     """
@@ -327,7 +402,7 @@ def read_url_file(path):
     text = data.decode("utf-16" if utf16 else "utf-8-sig")
     if "\0" in text:
         raise ValueError("it is not a text file")
-    lines = [line.strip() for line in text.splitlines()]
+    lines = without_blocks([line.strip() for line in text.splitlines()], path)
     return [line for line in lines
             if line and (not line.startswith("#") or SWITCHES_LINE.match(line))]
 
@@ -386,6 +461,10 @@ def list_switches(line, manual):
     if not words:
         return Parsed(None, False, False, [], None)     # None: as the run was started
     secrets = secrets_in(words)
+    shown = line
+    for secret in secrets:
+        shown = shown.replace(secret, "***")
+    words = ask_values(words, repr(shown))
     parser = build_parser(QuietParser)
     parser.set_defaults(output=None)
     try:
@@ -428,19 +507,23 @@ def list_switches(line, manual):
     return Parsed(options, given.silent, given.interactive, given.urls, given.file)
 
 
-def plan_list(lines, base, problems=None, manual=False, seen=(), start=None):
+def plan_list(lines, base, problems=None, manual=False, seen=(), start=None, skips=None):
     """Split the lines of a list file into (text, Options) pairs.
 
     Also say whether the last "#Switches" line asked for -s, and for -i. Each "#Switches" line
     sets the options of the lines below it; "#Switches" alone goes back to base. URLs and -f on
     a "#Switches" line are captured first. -s and -i only count on the last "#Switches" line of
-    the file given at the start, so that they cannot end the batch early.
+    the file given at the start, so that they cannot end the batch early. A "-URL" line leaves
+    that URL out of the lines below it; "--URL" leaves its domain out of the whole list.
     """
+    outermost = skips is None
+    skips = skips or Skips()
     last = max((n for n, line in enumerate(lines) if SWITCHES_LINE.match(line)), default=None)
     pairs, options, silent, interactive = [], start or base, False, False
     for number, line in enumerate(lines):
         if not SWITCHES_LINE.match(line):
-            pairs += [(text, options) for text in urls_in_line(line)]
+            if not skips.add(line, problems):
+                pairs += [(text, options) for text in urls_in_line(line) if skips.wanted(text, domains=False)]
             continue
         shown = line
         for secret in secrets_in(line.split()[1:]):
@@ -453,9 +536,9 @@ def plan_list(lines, base, problems=None, manual=False, seen=(), start=None):
                 problems.append(f"{shown}: {error}")
             continue
         options = parsed.options or base
-        pairs += [(text, options) for text in parsed.urls]
+        pairs += [(text, options) for text in parsed.urls if skips.wanted(text, domains=False)]
         if parsed.file:
-            pairs += plan_file(parsed.file, base, problems, manual, seen, options)
+            pairs += plan_file(parsed.file, base, problems, manual, seen, options, skips)
         for asked, name in ((parsed.silent, "-s"), (parsed.interactive, "-i")):
             if not asked:
                 continue
@@ -466,10 +549,14 @@ def plan_list(lines, base, problems=None, manual=False, seen=(), start=None):
                 silent = True
             else:
                 interactive = True
+    if outermost:       # only now are all the "--" lines known
+        pairs = [pair for pair in pairs if skips.wanted(pair[0], urls=False)]
+        if skips.count:
+            warn(f"note: {skips.count} address(es) left out because of - or -- lines")
     return pairs, silent, interactive
 
 
-def plan_file(path, base, problems, manual, seen, start):
+def plan_file(path, base, problems, manual, seen, start, skips):
     """The (text, Options) pairs of a list file named by -f on a "#Switches" line."""
     key = os.path.normcase(os.path.realpath(path))
     if key in seen:
@@ -482,7 +569,7 @@ def plan_file(path, base, problems, manual, seen, start):
         if problems is not None:
             problems.append(f"cannot read {path}: {error}")
         return []
-    return plan_list(lines, base, problems, manual, seen + (key,), start)[0]
+    return plan_list(lines, base, problems, manual, seen + (key,), start, skips)[0]
 
 
 def filter_pairs(pairs, problems=None):
@@ -798,6 +885,9 @@ def explain(error):
     if isinstance(error, PlaywrightError or ()):
         return message.split("\n", 1)[0]    # leave out Playwright's call log
     return message
+
+
+NO_PAGE_YET = "there is no page to capture yet: open one in the browser window"
 
 
 class Session:
@@ -1144,7 +1234,14 @@ class Session:
             return self.run(lambda: self.browse_site(url, kinds), url)
         return self.run(lambda: self.save(self.open(url), url, kinds), url)
 
+    def has_page(self):
+        """Is the window showing a page, and not the empty tab it opens with?"""
+        return bool(re.match(r"(?i)(https?|file):", self.current_page().url))
+
     def capture_shown(self):
+        if self.browser.is_connected() and not self.has_page():
+            warn(NO_PAGE_YET)
+            return True
         def action():
             page = self.current_page()
             settle(page)
@@ -1238,15 +1335,23 @@ def run_session(session, urls, interactive, listed, silent=False, batch=False, o
     if not session.manual:
         good = capture_all(session, urls, options)
     else:
-        session.run(lambda: goto(session.current_page(), urls[0]), urls[0])
-        session.sites.append(host_of(urls[0]).lower())     # -b: this one is asked about here
-        print("Log in in the browser window.")
+        if urls:
+            session.run(lambda: goto(session.current_page(), urls[0]), urls[0])
+            session.sites.append(host_of(urls[0]).lower())     # -b: this one is asked about here
+            print("Log in in the browser window.")
+        else:       # -m alone: the window opens empty
+            session.current_page()
+            print("Type an address in the browser window, and log in if you need to.")
+        good = True
         # With one URL, capture whatever the user has on screen. With a list, capture the list.
         what = f"the list ({len(urls)} pages)" if listed else "the page shown"
         while True:
             answer = ask(f"Press Enter to capture {what}, l to load a list file, or q to quit: ")
             if answer is None or answer.lower() == "q":
                 return True
+            if answer == "" and not listed and not session.has_page():
+                warn(NO_PAGE_YET)
+                continue
             if answer == "":
                 good = capture_all(session, urls, options) if listed else session.capture_shown()
                 break
@@ -1317,6 +1422,78 @@ class ImageFormat(argparse.Action):
         setattr(namespace, self.dest, kind)
 
 
+def folder_name(text):
+    """The answer to the question about -o."""
+    text = text.strip("\"'")    # Windows puts quotes around a folder dragged into the window
+    if not text or text.startswith("-"):
+        raise ValueError("give the name of a folder")
+    return text
+
+
+def image_kind(text):
+    if text.lower() not in ImageFormat.FORMATS:
+        raise ValueError("answer j or p")
+    return text.lower()
+
+
+# The switches that are asked about when they have no value:
+# letter: (long form, what it needs, question, check of the answer)
+NEEDS_VALUE = {
+    "g": ("--image", "j (JPG) or p (PNG)", "Picture format, j or p: ", image_kind),
+    "o": ("--output", "a folder", "Folder for the files: ", folder_name),
+    "w": ("--width", "a width in pixels", "Width in pixels: ", pixels),
+    "d": ("--delay", "a number of seconds", "Seconds between captures: ", seconds),
+}
+
+
+def bare_switch(word, following):
+    """The NEEDS_VALUE letter of word if it is such a switch and has no value, else None."""
+    cluster = re.fullmatch(r"-[hHiIsSmMvVxXrReEtTcClLbB]*([gGoOwWdD])", word)
+    if cluster:
+        letter = cluster.group(1).lower()
+    elif len(word) > 2 and word.startswith("--"):      # argparse accepts the start of a long form
+        longs = [option for option in build_parser()._option_string_actions if option.startswith(word)]
+        letter = next((key for key, value in NEEDS_VALUE.items() if longs == [value[0]]), None)
+    else:
+        return None
+    if letter is None or following is None:
+        return letter
+    if letter in "wd" and re.fullmatch(r"-?\.?\d[\d.,]*(px|k)?", following):
+        return None             # a number, also a negative one: argparse judges it
+    if following.startswith("-") or URL_IN_TEXT.match(following):
+        return letter
+    # An address without a scheme, where a number should be.
+    return letter if letter in "wd" and "." in following else None
+
+
+def ask_values(words, where):
+    """words with the missing values put in after -g, -o, -w and -d: the user is asked.
+
+    Nothing is captured until there are answers. Raises FatalError if there is none.
+    """
+    result = []
+    for position, word in enumerate(words):
+        result.append(word)
+        following = words[position + 1] if position + 1 < len(words) else None
+        letter = bare_switch(word, following)
+        if letter is None:
+            continue
+        _, needs, question, check = NEEDS_VALUE[letter]
+        warn(f"{where}: {word} needs {needs}")
+        while True:
+            answer = ask(question)
+            if answer is None:
+                raise FatalError(f"stopped: {word} needs {needs}")
+            try:
+                check(answer)
+            except (ValueError, argparse.ArgumentTypeError) as error:
+                warn(str(error))
+                continue
+            break
+        result.append(folder_name(answer) if letter == "o" else answer)
+    return result
+
+
 class QuietParser(argparse.ArgumentParser):
     """Reports a mistake as a ValueError instead of exiting."""
 
@@ -1367,7 +1544,7 @@ def build_parser(parser_class=argparse.ArgumentParser):
     parser.add_argument("-s", "-S", "--silent", action="store_true",
                         help="exit after the capture or the list, without asking what next")
     parser.add_argument("-m", "-M", "--manual", action="store_true",
-                        help="open a browser window and log in yourself")
+                        help="open a browser window and log in yourself; no URL is needed")
     parser.add_argument("-b", "-B", "--browse", action="store_true",
                         help="like -m, and stop at the first page of each new site, so that "
                              "you can get past a disclaimer or a login in the window")
@@ -1405,8 +1582,8 @@ def collect_urls(parser, args, problems):
             lines = read_url_file(args.file)
         except (OSError, ValueError) as error:
             parser.error(f"cannot read {args.file}: {error}")
-    if not texts and not [line for line in lines
-                          if not SWITCHES_LINE.match(line) and urls_in_line(line)]:
+    if not texts and not (args.manual and not args.file) and not [
+            line for line in lines if not SWITCHES_LINE.match(line) and urls_in_line(line)]:
         parser.error("give at least one URL, or a file with URLs in it with -f")
 
     base = options_from(args)
@@ -1419,6 +1596,7 @@ def collect_urls(parser, args, problems):
 def run(argv=None):
     parser = build_parser()
     argv = sys.argv[1:] if argv is None else argv
+    argv = ask_values(argv, "command line")
     args = parser.parse_intermixed_args(add_default_chunk(argv))
     if args.password is not None and args.user is None:
         parser.error("-p needs -u")
@@ -1432,7 +1610,7 @@ def run(argv=None):
     # Find the problems before asking for a password or starting a browser.
     problems = []
     urls, options, good, list_silent, list_interactive = collect_urls(parser, args, problems)
-    if not urls:
+    if not urls and (args.urls or args.file or not args.manual):   # -m alone needs none
         warn("no usable URL")
         return 1
     try:
@@ -1458,7 +1636,7 @@ def run(argv=None):
     code = 1
     try:
         with sync_playwright() as playwright:
-            session = Session(playwright, urls[0], args.output, args.user, password, args.manual,
+            session = Session(playwright, urls[0] if urls else "", args.output, args.user, password, args.manual,
                               options_from(args), browse=args.browse)
             try:
                 listed = bool(args.file) or len(urls) > 1
@@ -1487,6 +1665,9 @@ def run(argv=None):
 def main(argv=None):
     try:
         return run(argv)
+    except FatalError as error:     # from reading the switches, before there is a browser
+        warn(str(error))
+        return 1
     except KeyboardInterrupt:
         warn("stopped")
         return 130

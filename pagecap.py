@@ -7,6 +7,7 @@ import getpass
 import hashlib
 import importlib
 import io
+import json
 import os
 import re
 import subprocess
@@ -18,7 +19,7 @@ from datetime import datetime
 import zlib
 from urllib.parse import urlsplit
 
-__version__ = "3.6.0"
+__version__ = "3.7.0"
 
 WIDTH, HEIGHT = 1200, 900   # default page width, and the window height
 MIN_WIDTH, MAX_WIDTH = 100, 10000
@@ -55,6 +56,13 @@ SWITCHES_LINE = re.compile(r"#switches(\s|$)", re.IGNORECASE)
 # (a bot check, say), one host per line. The environment variable is for testing.
 NOPDF_FILE = os.environ.get("PAGECAP_NOPDF_FILE") or os.path.join(
     os.path.expanduser("~"), ".pagecap-nopdf.txt")
+
+# Kept logins (-k): one encrypted file per name, in the user's profile and never in the output
+# folder. The environment variable is for testing.
+LOGIN_DIR = os.environ.get("PAGECAP_LOGIN_DIR") or os.path.join(
+    os.path.expanduser("~"), ".pagecap", "logins")
+LOGIN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,39}")
+LOGIN_ENTROPY = b"pagecap kept login"     # DPAPI extra secret: ties the file to this program
 
 # Names Windows reserves for devices, whatever the extension.
 RESERVED_NAMES = re.compile(r"(?i)^(con|prn|aux|nul|com\d|lpt\d)(\.|$)")
@@ -483,6 +491,8 @@ def list_switches(line, manual):
         raise ValueError("-p needs -u")
     if given.manual or given.browse:
         warn("note: -m and -b are ignored on a #Switches line")
+    if given.keep_login or given.forget_login:
+        warn("note: -k and -z are ignored on a #Switches line")
 
     login = None
     if given.user is not None and manual:
@@ -582,6 +592,111 @@ def filter_pairs(pairs, problems=None):
         except ValueError:
             pass
     return urls, options, good
+
+
+# --- kept logins -----------------------------------------------------------
+
+def login_name(text):
+    """argparse type for -k and -z: letters, digits, _ . - only, so it is safe as a file name."""
+    if not LOGIN_NAME.fullmatch(text):
+        raise argparse.ArgumentTypeError(
+            "use up to 40 letters, digits, _ . or - (it names the file the login is kept in)")
+    return text
+
+
+def dpapi(data, protect):
+    """Encrypt or decrypt data with Windows DPAPI: only this Windows user can read the result.
+
+    Raises OSError if Windows refuses (a file from another user or computer, or a damaged one).
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.c_void_p)]
+
+    def blob_of(raw):
+        buffer = ctypes.create_string_buffer(raw, len(raw))
+        return Blob(len(raw), ctypes.cast(buffer, ctypes.c_void_p)), buffer
+
+    crypt32, kernel32 = ctypes.windll.crypt32, ctypes.windll.kernel32
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    function = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    function.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.POINTER(Blob),
+                         ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
+    source, keep_source = blob_of(data)
+    entropy, keep_entropy = blob_of(LOGIN_ENTROPY)
+    result = Blob()
+    # 1 = CRYPTPROTECT_UI_FORBIDDEN: never ask anything
+    if not function(ctypes.byref(source), None, ctypes.byref(entropy), None, None, 1,
+                    ctypes.byref(result)):
+        raise ctypes.WinError()
+    try:
+        return ctypes.string_at(result.data, result.size)
+    finally:
+        kernel32.LocalFree(result.data)
+
+
+def encrypting():
+    """Are kept logins encrypted? Only with Windows DPAPI; elsewhere they are plain text, and
+    only if the user agreed (run()). The variable is for testing the plain text path."""
+    return os.name == "nt" and not os.environ.get("PAGECAP_PLAIN_LOGINS")
+
+
+def login_path(name):
+    return os.path.join(LOGIN_DIR, name + ".login")
+
+
+def read_login(name):
+    """The kept login called name (Playwright's storage state), or None if there is none."""
+    path = login_path(name)
+    try:
+        with open(path, "rb") as handle:
+            blob = handle.read()
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        warn(f"warning: cannot read the kept login {name}: {error.strerror or error}")
+        return None
+    try:
+        return json.loads((dpapi(blob, protect=False) if encrypting() else blob).decode("utf-8"))
+    except (OSError, ValueError) as error:
+        warn(f"warning: the kept login {name} cannot be read (it belongs to another user, or is "
+             f"damaged), so it is not used: {error}. Remove it with -z {name}")
+        return None
+
+
+def write_login(name, state):
+    """Keep state, encrypted. Written to a temporary file first, so a failure loses nothing."""
+    os.makedirs(LOGIN_DIR, mode=0o700, exist_ok=True)
+    path = login_path(name)
+    temporary = path + ".tmp"
+    data = json.dumps(state).encode("utf-8")
+    # Plain text (not Windows): only the owner may open the file.
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as handle:
+        handle.write(dpapi(data, protect=True) if encrypting() else data)
+    os.replace(temporary, path)
+
+
+def forget_login(name):
+    """Delete the kept login called name. Return False if there was none."""
+    try:
+        os.remove(login_path(name))
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def state_for_hosts(state, hosts):
+    """The cookies and local storage in state that belong to hosts (or their sites), no others:
+    a kept login must not pick up the cookies of every site the window happened to load."""
+    def wanted(host):
+        host = host.lstrip(".").lower()
+        return any(related_hosts(host, other) for other in hosts)
+    return {"cookies": [cookie for cookie in state.get("cookies", []) if wanted(cookie["domain"])],
+            "origins": [origin for origin in state.get("origins", [])
+                        if wanted(host_of(origin.get("origin", "")))]}
 
 
 # --- browser ---------------------------------------------------------------
@@ -897,8 +1012,12 @@ class Session:
     """
 
     def __init__(self, playwright, home, output, user=None, password=None, manual=False,
-                 base=None, browse=False):
+                 base=None, browse=False, keep=None):
         self.playwright = playwright
+        self.keep = keep             # -k: the name of the kept login
+        self.kept = None             # what was kept under that name (Playwright's storage state)
+        self.last_state = None       # the newest copy of the login of the window, for saving
+        self.seen_hosts = set()      # sites that the window went to: only their cookies are kept
         # None for output and login means "as the run was started".
         self.base = base
         self.base_output = output
@@ -919,8 +1038,59 @@ class Session:
         self.secrets = {password} if password else set()    # to keep out of messages
         self.browser = launch_browser(playwright, headless=not manual)
         self.user, self.password, self.home = user, password, home
+        if keep:
+            self.kept = read_login(keep)
+            if self.kept is None:
+                warn(f"note: there is no kept login called {keep} yet; it is kept when this run "
+                     "ends, with the cookies of the sites you go to")
+            else:
+                warn(f"note: using the kept login {keep}")
+                # Sites kept earlier stay kept, even if this run does not go to them.
+                self.seen_hosts.update(cookie["domain"].lstrip(".").lower()
+                                       for cookie in self.kept.get("cookies", []))
         self.apply(self.base)
         self.start_context()
+
+    def at_start_login(self):
+        """Is this the login the run started with (not one from a #Switches line)?"""
+        return (self.user, self.password) == (self.base_login or (None, None))
+
+    def watch_page(self, page):
+        page.on("framenavigated", self.note_frame)
+
+    def note_frame(self, frame):
+        if frame.parent_frame is None and self.at_start_login():
+            host = host_of(frame.url).lower()
+            if host:
+                self.seen_hosts.add(host)
+
+    def snapshot_login(self):
+        """Copy the cookies of the window now, since the window may be closed before the end."""
+        if self.keep and self.at_start_login():
+            try:
+                self.last_state = self.context.storage_state()
+            except PlaywrightError:
+                pass
+
+    def keep_login(self):
+        """Save the login of the window as the kept login (-k), for the sites it has been to."""
+        if not self.keep:
+            return
+        if self.browser.is_connected():
+            self.snapshot_login()
+        if self.last_state is None:
+            return
+        state = state_for_hosts(self.last_state, self.seen_hosts)
+        if not state["cookies"]:
+            warn(f"note: no cookies to keep, so the kept login {self.keep} was not changed")
+            return
+        try:
+            write_login(self.keep, state)
+        except OSError as error:
+            warn(f"warning: the login could not be kept: {error.strerror or error}")
+            return
+        sites = ", ".join(sorted({cookie['domain'].lstrip('.') for cookie in state["cookies"]}))
+        warn(f"note: kept the login {self.keep} for {sites}")
 
     def start_context(self):
         """A fresh browser context, with the current login. Nothing carries over from the last."""
@@ -931,8 +1101,12 @@ class Session:
             credentials = {"username": self.user, "password": self.password,
                            "origin": f"{parts.scheme}://{parts.netloc.rsplit('@', 1)[-1]}"}
         self.logged_in = False
+        # A kept login is for the run's own login, not for one that a #Switches line brings.
+        state = self.kept if self.kept and self.at_start_login() else None
         self.context = self.browser.new_context(
-            viewport={"width": self.width, "height": HEIGHT}, http_credentials=credentials)
+            viewport={"width": self.width, "height": HEIGHT}, http_credentials=credentials,
+            storage_state=state)
+        self.context.on("page", self.watch_page)
         self.context.new_page()
 
     def apply(self, options, url=None):
@@ -1164,8 +1338,11 @@ class Session:
     def run(self, action, url=None):
         """Do one capture. Report failure and return False, so the rest can go on."""
         try:
-            action()
-            return True
+            try:
+                action()
+                return True
+            finally:
+                self.snapshot_login()
         except (CaptureError, PlaywrightError, OSError) as error:
             if not self.browser.is_connected():
                 raise FatalError("the browser has stopped") from error
@@ -1552,6 +1729,12 @@ def build_parser(parser_class=argparse.ArgumentParser):
                         help="username, for pages behind a login")
     parser.add_argument("-p", "-P", "--password",
                         help="password; asked for if -u is given without it")
+    parser.add_argument("-k", "-K", "--keep-login", type=login_name, metavar="NAME",
+                        help="use the login kept under NAME, and keep the login of this run "
+                             "under it when the run ends (Windows only; encrypted; with -m you "
+                             "log in by hand once)")
+    parser.add_argument("-z", "-Z", "--forget-login", type=login_name, metavar="NAME",
+                        help="delete the login kept under NAME, and exit")
     parser.add_argument("-v", "-V", "--version", action="version",
                         version=f"%(prog)s {__version__}")
     return parser
@@ -1602,6 +1785,12 @@ def run(argv=None):
         parser.error("-p needs -u")
     if args.silent and args.interactive:
         parser.error("-s cannot be used with -i")
+    if args.forget_login:
+        if forget_login(args.forget_login):
+            print(f"The kept login {args.forget_login} is deleted.")
+            return 0
+        warn(f"there is no kept login called {args.forget_login}")
+        return 1
     if args.browse:
         args.manual = True      # -b needs the window
     if args.manual and args.user is not None:
@@ -1619,6 +1808,24 @@ def run(argv=None):
         warn(f"cannot write to {os.path.abspath(args.output)}: {error.strerror or error}. "
              "Choose another folder with -o")
         return 1
+    if args.keep_login and not encrypting():
+        # No Windows DPAPI: the cookies would be plain text. The user decides, once, here.
+        print("Warning: login cookie information will be stored in plain text on this system "
+              f"({login_path(args.keep_login)}).")
+        print("  1: continue with unencrypted cookies")
+        print("  2: continue without keeping or using login cookies")
+        print("  3: abort the run")
+        while True:
+            answer = ask("Choose 1, 2 or 3: ")
+            if answer in (None, "3"):        # no answer (no terminal) also means: do not
+                warn("aborted")
+                return 1
+            if answer == "2":
+                args.keep_login = None
+                break
+            if answer == "1":
+                break
+            print("Type 1, 2 or 3.")
     if not load_playwright():
         return 1
 
@@ -1637,13 +1844,14 @@ def run(argv=None):
     try:
         with sync_playwright() as playwright:
             session = Session(playwright, urls[0] if urls else "", args.output, args.user, password, args.manual,
-                              options_from(args), browse=args.browse)
+                              options_from(args), browse=args.browse, keep=args.keep_login)
             try:
                 listed = bool(args.file) or len(urls) > 1
                 good &= run_session(session, urls, args.interactive or list_interactive, listed,
                                     args.silent or list_silent, bool(args.file), options)
                 code = 0 if good else 1
             finally:
+                session.keep_login()
                 if session.browser.is_connected():
                     session.browser.close()
     except (FatalError, PlaywrightError) as error:

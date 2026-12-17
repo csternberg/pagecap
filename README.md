@@ -41,6 +41,8 @@ This writes `en.wikipedia.org-wiki-Screenshot.jpg` to the current directory. Exi
 | `-i`, `--interactive` | Ask what to do next even if input is not a terminal |
 | `-u`, `--username` | Username, for pages behind a login |
 | `-p`, `--password` | Password. Leave it out to be asked for it |
+| `-k`, `--keep-login` NAME | Use the [login kept](#kept-logins--k) under NAME, and keep this run's login under it (encrypted on Windows; elsewhere plain text, after a question) |
+| `-z`, `--forget-login` NAME | Delete the login kept under NAME, and exit |
 | `-v`, `--version` | Show the version |
 | `-h`, `--help` | Show the help |
 
@@ -87,7 +89,7 @@ A dash written directly against a URL turns it into a rule:
 
 A `-` rule must be at the start of its line; `--` works anywhere in a line. Either way nothing else on that line is captured. A dash followed by a space (`- http://...`) is an ordinary bullet, and its URL is captured. The rules also cover lists read with `-f` on a `#Switches` line (from the `-` line on, or everywhere for `--`), but not URLs typed on the command line.
 
-The password and login are held in memory while pagecap runs. Nothing is saved for the next run.
+The password and login are held in memory while pagecap runs. Nothing is saved for the next run, unless you ask for it with [`-k`](#kept-logins--k).
 
 ### Manual login
 
@@ -98,6 +100,22 @@ python pagecap.py -m https://site/page
 The URL is optional: `python pagecap.py -m` opens an empty browser window, where you type the address yourself. A browser window opens. Log in there, then press Enter in PowerShell. With one URL, that captures the page shown in the newest tab, named after its address. With several URLs or `-f`, it captures the whole list. Instead of Enter you can type **l** and the name of a [list file](#switches-inside-a-list-file) to capture that list with the login you just made, or **q** to quit.
 
 Use `-m` for two-step logins, single sign-on and one-time codes.
+
+### Kept logins (`-k`)
+
+By default nothing is saved when pagecap ends, so you log in again next time. `-k NAME` keeps the login (the cookies) for the next run:
+
+```powershell
+python pagecap.py -m -k work https://site/page     # log in by hand in the window; kept when the run ends
+python pagecap.py -k work -f urls.txt               # later: already logged in, no window needed
+python pagecap.py -z work                           # delete the kept login
+```
+
+- **NAME is a label you choose** (up to 40 letters, digits, `_`, `.` or `-`). It is not the username or the site. Each name is a separate login, so `-k work` and `-k home` can hold two accounts. Use the same name again to use it, and to refresh it.
+- The login is saved when the run ends (and after each capture, so closing the window by hand does not lose it). `-u` works too: `-u NAME -k work` logs in and keeps the result.
+- Only the cookies and local storage of the sites the window went to are kept, so other sites it happened to load are not. A sign-in service on another domain counts if the window went to it, as it does in a manual login. Sites kept earlier stay kept.
+- It is encrypted with Windows DPAPI, so only your Windows user on this computer can read it, and it is decrypted only in memory. It lives in `.pagecap\logins` in your user folder, never in the output folder. **Other systems than Windows have no DPAPI:** there `-k` warns that the cookies would be stored as plain text (readable only by you, mode 600, but not encrypted) and asks: **1** continue with unencrypted cookies, **2** continue without keeping or using login cookies, **3** abort the run. No answer (no terminal) aborts. The question is asked at the start of every run with `-k`, because `-k` covers the whole run, not one host. `-z` needs no question. Passwords are never kept, but the cookies are as good as the login while they last: a program running as you can use DPAPI too. Delete a login you no longer need with `-z`.
+- A kept login is for the login the run starts with; it is not used for a login given on a `#Switches` line, and `-k` and `-z` are ignored on such a line. Cookies expire, and sites may end a session at any time; then log in again with `-m -k NAME`.
 
 ### Disclaimers and other first pages (`-b`)
 
@@ -182,7 +200,7 @@ https://site/e
 
 - `a` and `d` use the switches pagecap was started with. `b` and `c` are captured with `-x -d 5` (the start switches are not added to these, so the delay is 0 if `-d` is not repeated; only the output folder and login are kept).
 - `#Switches` alone goes back to the switches pagecap was started with.
-- All switches work on a `#Switches` line, except `-m` and `-b`, which are ignored (the browser is chosen when pagecap starts). The same goes for a list given with `-f` when starting, one loaded with **l** at the menu, and one loaded at the first prompt with `-m`.
+- All switches work on a `#Switches` line, except `-m`, `-b`, `-k` and `-z`, which are ignored (the browser and its login are chosen when pagecap starts). The same goes for a list given with `-f` when starting, one loaded with **l** at the menu, and one loaded at the first prompt with `-m`.
 - `-o`, `-u` and `-p` keep the values from the start unless the line gives others. With `-u`, a new browser session is started for these lines, and the password is only offered to the site of the first URL after it (as at the start). Without `-p` you are asked for the password when the file is read, before anything is captured. With `-m` on the start line, `-u` and `-p` are ignored, since you log in yourself.
 - URLs on a `#Switches` line are captured first, with that line's switches. `-f FILE` reads another list at that place (a list that includes itself is skipped); it is processed with the line's switches, and goes back to them when it ends.
 - `-s` and `-i` only count on the last `#Switches` line of the main list, so that they cannot end the batch early. With `-s` pagecap exits after the list instead of asking what next; with `-i` it asks what next even if input is not a terminal.

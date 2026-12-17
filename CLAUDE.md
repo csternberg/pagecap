@@ -43,6 +43,7 @@ To test `-r`, use `/slowimg` with `-r -i` and pipe in `y` (or `n`) and then `q`.
 - With `-f`, `Session.report()` and `filter_urls()` collect problems and `run()` writes them with `write_error_log()`.
 - `#Switches` lines in a list file are read by `plan_list()`/`list_switches()`, which reuse `build_parser()` (with `QuietParser`) and give each URL an `Options`; `capture_all()` applies them. All switches count except `-m`; `-s` and `-i` only on the last line of the main list. `Session.apply()` also swaps output folder and login (a new context, so the password goes only to the first URL after the line); `Options.output` and `.login` are `None` for "as started". Passwords are masked in messages (`secrets_in()`).
 - `-t`, `-c` and `-e` write `.txt`/`.pdf` files from `Session.save_extras()`, after the picture is saved, so a failure there leaves it. They replace the picture unless `-g` is given (`Session.format` is `"jpg"`, `"png"` or `None`; `screenshots(fmt=None)` only loads the page); `-x` checks the files that would be written. `-c` implies `-t` (`options_from()`): `page_text()` marks the images in the DOM, reads each with `locator.screenshot()` and RapidOCR (`ocr_engine()`, offered for installation on demand) and puts the text in place of the marker. `page_pdf()` uses `page.pdf()` (headless only, so with `-m` `manual_pdf()` reloads the page in a hidden browser with the window's cookies; the first PDF per site is compared with the window's text (`word_overlap()`), and a site that differs is skipped and written to `NOPDF_FILE` in the home folder, so a bot check cannot give a PDF of the wrong page. `PAGECAP_NOPDF_FILE` overrides the file for tests; `/botcheck` on the test site imitates a bot check), screen media, and `NO_LINKS_JS` for `-l`; Chromium caps a PDF page at about 200 in, hence `MAX_PDF_PAGE`.
+- `-k NAME` (kept logins; `-z NAME` deletes one and exits): `Session.kept` is read at start (`read_login()`) and passed as `storage_state` to the context made for the run's own login only (`at_start_login()`; not for a `#Switches` login; `-k`/`-z` are ignored on such a line). `Session.run()` copies the state after every capture (`snapshot_login()`), so a window closed by hand loses nothing; `keep_login()` writes it at the end, filtered to `seen_hosts` (hosts of top-level navigations, plus those already in the loaded login) and does nothing if no cookies are left. NAME is checked by `login_name()` (it becomes the file name). Test with `PAGECAP_LOGIN_DIR` set to a temp folder: `-u tester -p test-pass-123 -k demo` on `/private`, then `-k demo` alone gives the same picture; without `-k` it gives the login form. (Real `%APPDATA%` is not used; the files live under the user profile.)
 - `-m` needs no URL (without `-f`): the window opens on an empty tab for the user to type in; `Session.has_page()` keeps that tab (or an error page) from being captured.
 - `-b` (implies `-m`) makes `Session.capture()` call `browse_site()` for the first URL of each site not in `Session.sites` (`related_hosts()`): the page opens in the window, the user presses Enter/s/q, then the window's page is saved and the requested URL after it if it differs (`same_page()`). `Session.skipped` hosts are passed over, `Session.quit` ends the list and the menu. Sites seen at the first prompt or with `p` count as done.
 - List files are not one URL per line: `urls_in_line()` (used by `plan_list()`) returns the words starting with `http:`, `https:` or `file://`, trimmed by `trim_link()`; other text is ignored silently. Scheme-less lines are therefore skipped. URLs given on the command line, on a `#Switches` line or at a prompt still go through `check_url()` as they are. Malformed ones are reported by `filter_urls()`.
@@ -68,14 +69,19 @@ To test `-r`, use `/slowimg` with `-r -i` and pipe in `y` (or `n`) and then `q`.
 
 ## Security rules
 
-- Never write a password or session to disk, and mask the password in messages (`Session.report()`).
+- Never write a password to disk, and mask it in messages (`Session.report()`). A session (cookies) is written only by `-k`, which the user must ask for: encrypted with Windows DPAPI (`dpapi()`), only for the sites the window went to (`state_for_hosts()`), in `LOGIN_DIR` in the user profile, never in the output folder or the repo. Without DPAPI (not Windows) the file is plain text (mode 600) and only after the user answers 1 to the question in `run()`; no answer aborts. `PAGECAP_PLAIN_LOGINS=1` exercises that path on Windows (testing only). Never log or print cookie values.
 - The password is only offered to the site of the first URL. Keep the host check in `form_login()` and the `origin` on HTTP credentials.
 - A failed login ends the run, so a wrong password is not retried until the account is locked.
 - Once logged in, do not submit a password form on the page that was asked for: it may be a "change password" form.
 - Do not add tricks to get past bot detection or CAPTCHAs. `-m` lets the user log in by hand.
+
+## Where we stopped
+
+Nothing pending. Kept logins (`-k NAME`, `-z NAME`, v3.7.0) were tested by the user by hand on Windows and on a Mac (the 1/2/3 plain-text question included) and work as described. `-k` and `-z` on a `#Switches` line stay ignored with a note, by the user's decision; honoring `-k` on the first `#Switches` line before any URL was offered and declined for now.
 
 ## Ideas not done
 
 - Expanding panels that scroll inside a page.
 - Dismissing cookie banners.
 - Two-step login forms with `-u`.
+- Encrypting kept logins on systems other than Windows (today they are plain text there, after a question). Not tested on a real non-Windows system.
